@@ -11,6 +11,7 @@ from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 
 from . import data, db, pg_api, pgdb, pipeline
@@ -42,6 +43,8 @@ class TrainRequest(BaseModel):
     enc2: Literal[25, 20, 15, 10] = 25
     context: bool = True     # feature di contesto temporale (non usate dalla CNN)
     calibrate: bool = True   # calibrazione della soglia sulla validazione
+    split: Literal["seizures", "time"] = "seizures"  # time = come l'originale MATLAB
+    seq_len: int = Field(1, ge=1, le=120)  # solo LSTM: secondi di storia per predizione
 
 
 class TestRequest(BaseModel):
@@ -94,12 +97,12 @@ async def upload_dataset(file: UploadFile = File(...)):
                 raise HTTPException(413, "File troppo grande")
             tmp.write(chunk)
     try:
-        data.read_mat(tmp_path)  # validazione
+        await run_in_threadpool(data.read_mat, tmp_path)  # validazione, senza bloccare il server
     except Exception as e:
         tmp_path.unlink(missing_ok=True)
         raise HTTPException(422, str(e)) from e
     tmp_path.replace(data.dataset_path(stem))
-    return {"id": stem, **data.dataset_info(stem)}
+    return {"id": stem, **(await run_in_threadpool(data.dataset_info, stem))}
 
 
 @app.get("/api/models")
@@ -118,7 +121,7 @@ def start_training(req: TrainRequest):
         dataset=req.dataset, kind=req.network, balance=req.balance,
         specification=req.specification, group=req.classification == "group",
         epochs=req.epochs, enc1=req.enc1, enc2=req.enc2,
-        context=req.context, calibrate=req.calibrate,
+        context=req.context, calibrate=req.calibrate, split=req.split, seq_len=req.seq_len,
     )
     def work(job):
         started = time.perf_counter()

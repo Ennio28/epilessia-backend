@@ -94,7 +94,8 @@ def test_dataset_info_is_cached_until_the_file_changes(small, monkeypatch):
 
 def test_train_and_test_on_combined_dataset(two_patients):
     r = pipeline.train(Job("t"), pipeline.TrainOptions(dataset=data.COMBINED_ID, kind="multilayer", epochs=1))
-    parts = [data.make_split(f, t, False) for f, t in two_patients.values()]
+    parts = [data.make_split(f, t, False, "seizures") for f, t in two_patients.values()]
+    assert r["meta"]["split"] == "seizures"
     assert r["n_test"] == sum(len(p.y_test) for p in parts)
     tested = pipeline.test_saved(data.COMBINED_ID, "multilayer", balance=False, group=False)
     assert tested["n_test"] == r["n_test"]

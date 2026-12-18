@@ -2,13 +2,15 @@
 
 Rispetto all'originale MATLAB:
 * preprocessing robusto (arcsinh + z-score) e feature di contesto causali (``features.py``);
-* blocco di validazione cronologico per l'early stopping (si tiene la rete col miglior val loss);
-* calibrazione della soglia di decisione sulla validazione (offset additivi sui punteggi);
-* AUC, indipendente dalla soglia, accanto a sensibilita' e specificita'.
+* split per numero di crisi (validazione e test hanno sempre almeno una crisi) e blocco di
+  validazione cronologico per l'early stopping (si tiene la rete col miglior val loss);
+* regola di decisione calibrata sulla validazione: punteggi smussati nel tempo (media causale) e
+  una soglia per classe, al posto dell'argmax;
+* AUC, indipendente dalla soglia, e metriche per evento (crisi previste/rilevate, falsi allarmi/ora).
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Callable
 
@@ -20,7 +22,7 @@ from scipy.stats import rankdata
 from . import data
 from .config import MODELS_DIR
 from .data import ICTAL, INTERICTAL, PREICTAL, Scaler, Split
-from .features import Preprocessor
+from .features import Preprocessor, causal_mean
 from .jobs import Job
 from .models import CHUNK, KINDS, N_CLASSES, SEQ_LEN, WINDOW, StackedAutoencoder, build_model
 
@@ -38,6 +40,11 @@ DEFAULT_CONTEXT: tuple[tuple[str, int], ...] = (("mean", 30), ("detrend", 1800))
 NO_CONTEXT_KINDS = ("cnn",)
 # Reti addestrate con MSE (uscite lineari); le altre con cross-entropy (uscite = logit).
 MSE_KINDS = ("multilayer", "delays")
+# Finestre (in secondi) provate per lo smoothing causale dei punteggi, scelte sulla validazione.
+SMOOTH_GRID = (1, 5, 15, 30, 60, 120)
+# Allarmi separati da meno di questo intervallo contano come uno solo (metriche per evento).
+MERGE_GAP_S = 60
+EVAL_BATCH = 4096
 
 
 @dataclass
@@ -51,7 +58,9 @@ class TrainOptions:
     enc1: int = 25
     enc2: int = 25
     context: bool = True    # feature di contesto temporale
-    calibrate: bool = True  # calibra la soglia sulla validazione
+    calibrate: bool = True  # calibra la regola di decisione sulla validazione
+    split: str = "seizures"  # seizures | time (come l'originale)
+    seq_len: int = SEQ_LEN  # LSTM: secondi di storia per ogni predizione (1 = come l'originale)
 
 
 # --------------------------------------------------------------------------- #
@@ -70,6 +79,13 @@ def build_windows(x: np.ndarray, y: np.ndarray, size: int = WINDOW) -> tuple[np.
     if not imgs:
         raise ValueError("Nessuna finestra omogenea trovata: dataset troppo piccolo per la CNN")
     return np.stack(imgs)[:, None].astype(np.float32), np.asarray(labels, dtype=np.int64)
+
+
+def causal_windows(z: torch.Tensor, idx: torch.Tensor, length: int, seg_start: torch.Tensor) -> torch.Tensor:
+    """(B, length, F): per ogni indice t i ``length`` vettori fino a t compreso, senza uscire dal pezzo
+    contiguo di t (all'inizio del pezzo si ripete il primo vettore)."""
+    pos = idx[:, None] + torch.arange(-length + 1, 1)
+    return z[torch.maximum(pos, seg_start[idx][:, None])]
 
 
 def chunk_series(x, y, w=None, length: int = CHUNK):
@@ -111,9 +127,27 @@ def balanced_ce_weights(y: np.ndarray) -> torch.Tensor:
     return torch.tensor(w / w.mean(), dtype=torch.float32)
 
 
+def inverse_frequency(y: np.ndarray) -> np.ndarray:
+    """Peso per classe = inverso della frequenza (media 1 sui campioni): bilanciamento senza togliere righe."""
+    counts = np.maximum(np.bincount(y, minlength=N_CLASSES), 1).astype(np.float64)
+    return (len(y) / (N_CLASSES * counts)).astype(np.float32)
+
+
 # --------------------------------------------------------------------------- #
 # Ciclo di training generico
 # --------------------------------------------------------------------------- #
+def _batched_loss(model, loss_fn: Callable, tensors, batch_size: int = EVAL_BATCH) -> float:
+    """Loss su tutto il set a blocchi (la LSTM con sequenze non sta in memoria tutta insieme)."""
+    n = len(tensors[0])
+    if n <= batch_size:
+        return float(loss_fn(model, *tensors))
+    total = 0.0
+    for i in range(0, n, batch_size):
+        part = [t[i:i + batch_size] for t in tensors]
+        total += float(loss_fn(model, *part)) * len(part[0])
+    return total / n
+
+
 def _fit(model, loss_fn: Callable, tensors, job: Job, *, epochs: int, lr: float,
          batch_size: int, val=None, params=None) -> None:
     opt = torch.optim.Adam(params if params is not None else model.parameters(), lr=lr)
@@ -135,7 +169,7 @@ def _fit(model, loss_fn: Callable, tensors, job: Job, *, epochs: int, lr: float,
         if val is not None:
             model.eval()
             with torch.no_grad():
-                val_loss = float(loss_fn(model, *val))
+                val_loss = _batched_loss(model, loss_fn, val)
             if val_loss < best_val:  # come MATLAB: si tiene la rete col miglior validation
                 best_val = val_loss
                 best_state = {k: v.clone() for k, v in model.state_dict().items()}
@@ -172,12 +206,16 @@ def train(job: Job, opts: TrainOptions) -> dict:
         raise ValueError(f"Rete sconosciuta: {kind}")
     if kind == "autoencoder" and opts.enc2 > opts.enc1:
         raise ValueError("Number of features in the first encoder cannot be lower than in the second encoder")
+    seq_len = opts.seq_len if kind == "lstm" else SEQ_LEN
+    if seq_len < 1:
+        raise ValueError("seq_len deve essere almeno 1")
 
-    split = data.split_dataset(opts.dataset, opts.balance)
+    split = data.split_dataset(opts.dataset, opts.balance, opts.split)
+    seg = split.piece_start()
 
     context = DEFAULT_CONTEXT if (opts.context and uses_context(kind)) else ()
     prep = Preprocessor.fit(split.x[:split.n_fit_block], context)
-    z = prep(split.x)  # intera serie contigua: il contesto causale vede solo il passato
+    z = prep(split.x, seg_start=seg)  # il contesto causale vede solo il passato del proprio pezzo
     n_in = prep.n_features
     xf, yf = z[split.fit_idx], split.y[split.fit_idx]
     xv, yv = z[split.val], split.y[split.val]
@@ -195,9 +233,14 @@ def train(job: Job, opts: TrainOptions) -> dict:
 
     elif kind == "delays":
         job.start_stage("Training network with delays", 0, 1)
-        cw = class_weights(yf, opts.specification)
+        # rete ricorrente: serve una serie contigua. Il bilanciamento non toglie righe (creerebbe salti
+        # temporali artificiali) ma pesa le classi con l'inverso della frequenza.
+        xd, yd = z[:split.n_fit_block], split.y[:split.n_fit_block]
+        cw = class_weights(yd, opts.specification)
+        if opts.balance:
+            cw = cw * inverse_frequency(yd)
         va = chunk_series(xv, yv, cw[yv]) if has_val else None
-        _fit(model, _weighted_mse_seq, chunk_series(xf, yf, cw[yf]), job, epochs=ep, lr=lr,
+        _fit(model, _weighted_mse_seq, chunk_series(xd, yd, cw[yd]), job, epochs=ep, lr=lr,
              batch_size=bs, val=va)
 
     elif kind == "cnn":
@@ -215,10 +258,20 @@ def train(job: Job, opts: TrainOptions) -> dict:
 
     elif kind == "lstm":
         job.start_stage("Training LSTM", 0, 1)
-        seq = lambda a: torch.from_numpy(a).unsqueeze(1).repeat(1, SEQ_LEN, 1)  # noqa: E731
-        va = (seq(xv), torch.from_numpy(yv)) if has_val else None
-        _fit(model, _ce(balanced_ce_weights(yf)), (seq(xf), torch.from_numpy(yf)), job,
-             epochs=ep, lr=lr, batch_size=bs, val=va)
+        cw = balanced_ce_weights(yf)
+        ce = _ce(cw)
+        if seq_len == 1:
+            seq = lambda a: torch.from_numpy(a).unsqueeze(1)  # noqa: E731
+            va = (seq(xv), torch.from_numpy(yv)) if has_val else None
+            _fit(model, ce, (seq(xf), torch.from_numpy(yf)), job, epochs=ep, lr=lr, batch_size=bs, val=va)
+        else:
+            # sequenze vere: gli ultimi seq_len secondi, presi dalla serie contigua (anche col bilanciamento)
+            zt, st = torch.from_numpy(z), torch.from_numpy(seg)
+            loss = lambda m, i, y: F.cross_entropy(m(causal_windows(zt, i, seq_len, st)), y, weight=cw)  # noqa: E731
+            vidx = torch.arange(split.n_fit_block, split.n_train)
+            va = (vidx, torch.from_numpy(yv)) if has_val else None
+            _fit(model, loss, (torch.from_numpy(split.fit_idx), torch.from_numpy(yf)), job,
+                 epochs=ep, lr=lr, batch_size=bs, val=va)
 
     else:  # autoencoder: 2 autoencoder sparsi in cascata + softmax + fine tuning
         assert isinstance(model, StackedAutoencoder)
@@ -244,113 +297,118 @@ def train(job: Job, opts: TrainOptions) -> dict:
 
     job.check()
 
-    bias = np.zeros(N_CLASSES, dtype=np.float32)
+    decision = Decision()
     if opts.calibrate and has_val:
-        scores, truth = predict_scores(kind, model, z[split.val], split.y[split.val])
-        bias = calibrate(scores, truth, opts.specification)
+        scores, truth = scores_at(kind, model, z, seg, np.arange(split.n_fit_block, split.n_train), seq_len), yv
+        decision = fit_decision(kind, scores, truth, seg[split.val] - split.n_fit_block)
 
     meta = {
         "dataset": opts.dataset, "kind": kind, "balance": opts.balance,
         "specification": opts.specification if kind in MSE_KINDS else "none",
         "epochs": ep, "enc1": opts.enc1, "enc2": opts.enc2,
-        "context": [list(op) for op in context], "calibrated": bool(opts.calibrate and has_val),
-        "bias": [round(float(b), 4) for b in bias],
+        "context": [list(op) for op in context], "calibrated": decision.calibrated,
+        "bias": [round(float(b), 4) for b in decision.bias],
+        "decision": decision.to_dict(), "split": opts.split, "seq_len": seq_len,
         "trained_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
-    save_model(opts.dataset, kind, model, prep, bias, meta)
-    result = evaluate(kind, model, prep, bias, split, opts.group)
+    save_model(opts.dataset, kind, model, prep, decision, meta)
+    result = evaluate(kind, model, prep, decision, split, opts.group, seq_len)
     result["meta"] = meta
     return result
 
 
 # --------------------------------------------------------------------------- #
-# Salvataggio / caricamento
+# Regola di decisione
 # --------------------------------------------------------------------------- #
-def model_path(dataset: str, kind: str):
-    if not data.valid_id(dataset) or kind not in KINDS:
-        raise ValueError("Dataset o rete non valida")
-    return MODELS_DIR / dataset / f"{kind}.pt"
+@dataclass
+class Decision:
+    """Da punteggi della rete a classi.
 
-
-def save_model(dataset: str, kind: str, model, prep: Preprocessor, bias: np.ndarray, meta: dict) -> None:
-    path = model_path(dataset, kind)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    torch.save({"state": model.state_dict(), "prep": prep.to_dict(), "bias": [float(b) for b in bias],
-                "meta": meta}, path)
-
-
-def load_model(dataset: str, kind: str):
-    path = model_path(dataset, kind)
-    if not path.exists():
-        raise FileNotFoundError(
-            f"Nessuna rete '{kind}' salvata per il dataset '{dataset}': addestrala prima.")
-    ckpt = torch.load(path, map_location="cpu", weights_only=True)
-    meta = ckpt["meta"]
-    if "prep" in ckpt:
-        prep = Preprocessor.from_dict(ckpt["prep"])
-    else:  # rete salvata dalla versione precedente (normalizzazione min-max, nessuna calibrazione)
-        prep = Scaler.from_dict(ckpt["scaler"])
-    n_in = prep.n_features if uses_context(kind) else prep.n_base
-    model = build_model(kind, meta.get("enc1", 25), meta.get("enc2", 25), n_in)
-    model.load_state_dict(ckpt["state"])
-    bias = np.asarray(ckpt.get("bias", [0.0] * N_CLASSES), dtype=np.float32)
-    return model, prep, bias, meta
-
-
-def saved_models(dataset: str) -> dict[str, dict | None]:
-    out: dict[str, dict | None] = {}
-    for kind in KINDS:
-        path = model_path(dataset, kind)
-        if path.exists():
-            out[kind] = torch.load(path, map_location="cpu", weights_only=True)["meta"]
-        else:
-            out[kind] = None
-    return out
-
-
-def test_saved(dataset: str, kind: str, balance: bool, group: bool) -> dict:
-    model, prep, bias, meta = load_model(dataset, kind)
-    result = evaluate(kind, model, prep, bias, data.split_dataset(dataset, balance), group)
-    result["meta"] = meta
-    return result
-
-
-# --------------------------------------------------------------------------- #
-# Punteggi, calibrazione, test e metriche
-# --------------------------------------------------------------------------- #
-def predict_scores(kind: str, model, x: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Punteggi per classe (N,3) e classi vere allineate (la CNN lavora per finestre).
-
-    Reti MSE: uscite lineari. Reti con cross-entropy: log-probabilita'.
+    * ``thresholds`` None: argmax dei punteggi + ``bias`` (reti salvate prima di questa versione, o
+      calibrazione disattivata con bias nulli).
+    * altrimenti: probabilita' per classe smussate con una media causale su ``smooth`` secondi; ictale se
+      supera la sua soglia, altrimenti pre-ictale se supera la sua, altrimenti interictale.
     """
-    model.eval()
-    with torch.no_grad():
-        if kind == "cnn":
-            imgs, labels = build_windows(x, y)
-            return F.log_softmax(model(torch.from_numpy(imgs)), dim=1).numpy(), labels
-        if kind == "delays":
-            xc, *_ = chunk_series(x, y)
-            return model(xc).reshape(-1, N_CLASSES)[:len(x)].numpy(), y
-        xt = torch.from_numpy(x)
-        if kind == "lstm":
-            xt = xt.unsqueeze(1).repeat(1, SEQ_LEN, 1)
-        out = model(xt)
-        return (out if kind in MSE_KINDS else F.log_softmax(out, dim=1)).numpy(), y
+    thresholds: dict[int, float] | None = None
+    smooth: dict[int, int] = field(default_factory=lambda: {PREICTAL: 1, ICTAL: 1})
+    bias: np.ndarray = field(default_factory=lambda: np.zeros(N_CLASSES, dtype=np.float32))
+
+    @property
+    def calibrated(self) -> bool:
+        return self.thresholds is not None or bool(np.any(self.bias))
+
+    def evidence(self, kind: str, scores: np.ndarray, seg_start: np.ndarray | None = None) -> np.ndarray:
+        """Punteggi su cui si applica la regola (e si calcola l'AUC)."""
+        if self.thresholds is None:
+            return scores
+        prob = scores if kind in MSE_KINDS else np.exp(scores)
+        out = prob.astype(np.float32, copy=True)
+        for c in (PREICTAL, ICTAL):
+            if self.smooth[c] > 1:
+                out[:, c] = causal_mean(prob[:, c], self.smooth[c], seg_start)
+        return out
+
+    def predict(self, evidence: np.ndarray) -> np.ndarray:
+        if self.thresholds is None:
+            return (evidence + self.bias).argmax(axis=1)
+        pred = np.full(len(evidence), INTERICTAL, dtype=np.int64)
+        pred[evidence[:, PREICTAL] >= self.thresholds[PREICTAL]] = PREICTAL
+        pred[evidence[:, ICTAL] >= self.thresholds[ICTAL]] = ICTAL
+        return pred
+
+    def to_dict(self) -> dict:
+        d: dict = {"rule": "argmax", "bias": [float(b) for b in self.bias]}
+        if self.thresholds is not None:
+            d = {"rule": "thresholds",
+                 "thresholds": {"preictal": float(self.thresholds[PREICTAL]), "ictal": float(self.thresholds[ICTAL])},
+                 "smooth_s": {"preictal": int(self.smooth[PREICTAL]), "ictal": int(self.smooth[ICTAL])},
+                 "bias": [0.0] * N_CLASSES}
+        return d
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "Decision":
+        if d.get("rule") == "thresholds":
+            t, s = d["thresholds"], d["smooth_s"]
+            return cls({PREICTAL: t["preictal"], ICTAL: t["ictal"]}, {PREICTAL: s["preictal"], ICTAL: s["ictal"]})
+        return cls(bias=np.asarray(d.get("bias", [0.0] * N_CLASSES), dtype=np.float32))
 
 
-def predict(kind: str, model, x: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Classi predette (argmax dei punteggi) e classi vere allineate."""
-    scores, truth = predict_scores(kind, model, x, y)
-    return scores.argmax(axis=1), truth
+def best_threshold(score: np.ndarray, positive: np.ndarray, n_candidates: int = 256) -> tuple[float, float]:
+    """Soglia che massimizza la balanced accuracy (sens + spec) / 2 di ``score >= soglia``; restituisce
+    (soglia, balanced accuracy)."""
+    pos, neg = np.sort(score[positive]), np.sort(score[~positive])
+    cand = np.unique(np.quantile(score, np.linspace(0, 1, n_candidates)))
+    sens = 1 - np.searchsorted(pos, cand, side="left") / len(pos)
+    spec = np.searchsorted(neg, cand, side="left") / len(neg)
+    ba = (sens + spec) / 2
+    i = int(np.argmax(ba))
+    return float(cand[i]), float(ba[i])
+
+
+def fit_decision(kind: str, scores: np.ndarray, truth: np.ndarray, seg_start: np.ndarray | None = None,
+                 grid: tuple[int, ...] = SMOOTH_GRID) -> Decision:
+    """Per ciascuna classe (pre-ictale, ictale) sceglie sulla validazione la finestra di smoothing e la
+    soglia con la miglior balanced accuracy uno-contro-tutti. A parita' si preferisce la finestra piu'
+    corta (meno ritardo). Una classe assente dalla validazione tiene soglia 0,5 e nessuno smoothing."""
+    prob = scores if kind in MSE_KINDS else np.exp(scores)
+    thresholds, smooth = {PREICTAL: 0.5, ICTAL: 0.5}, {PREICTAL: 1, ICTAL: 1}
+    for c in (PREICTAL, ICTAL):
+        positive = truth == c
+        if not positive.any() or positive.all():
+            continue
+        best = -1.0
+        for w in grid:
+            ev = causal_mean(prob[:, c], w, seg_start) if w > 1 else prob[:, c]
+            t, ba = best_threshold(ev, positive)
+            if ba > best + 1e-4:
+                best, thresholds[c], smooth[c] = ba, t, w
+    return Decision(thresholds, smooth)
 
 
 def calibrate(scores: np.ndarray, truth: np.ndarray, specification: str,
               steps: int = 31, span: float = 3.0) -> np.ndarray:
-    """Offset additivi sui punteggi pre-ictale e ictale che massimizzano la balanced accuracy
-    sulla validazione (una piccola penalita' preferisce offset vicini a zero).
-
-    La specification sposta il peso fra le due classi: prediction -> pre-ictale, detection -> ictale.
-    """
+    """Regola della versione precedente (resta per confronto): offset additivi sui punteggi pre-ictale e
+    ictale che massimizzano la balanced accuracy sulla validazione, poi argmax."""
     bias = np.zeros(N_CLASSES, dtype=np.float32)
     present = [c for c in (PREICTAL, ICTAL) if (truth == c).any() and (truth != c).any()]
     if not present:
@@ -380,6 +438,109 @@ def calibrate(scores: np.ndarray, truth: np.ndarray, specification: str,
     return best
 
 
+# --------------------------------------------------------------------------- #
+# Salvataggio / caricamento
+# --------------------------------------------------------------------------- #
+def model_path(dataset: str, kind: str):
+    if not data.valid_id(dataset) or kind not in KINDS:
+        raise ValueError("Dataset o rete non valida")
+    return MODELS_DIR / dataset / f"{kind}.pt"
+
+
+def save_model(dataset: str, kind: str, model, prep: Preprocessor, decision: Decision, meta: dict) -> None:
+    path = model_path(dataset, kind)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    torch.save({"state": model.state_dict(), "prep": prep.to_dict(), "bias": [float(b) for b in decision.bias],
+                "decision": decision.to_dict(), "meta": meta}, path)
+
+
+def load_model(dataset: str, kind: str):
+    """(rete, preprocessing, regola di decisione, metadati) dell'ultima rete salvata."""
+    path = model_path(dataset, kind)
+    if not path.exists():
+        raise FileNotFoundError(
+            f"Nessuna rete '{kind}' salvata per il dataset '{dataset}': addestrala prima.")
+    ckpt = torch.load(path, map_location="cpu", weights_only=True)
+    meta = ckpt["meta"]
+    if "prep" in ckpt:
+        prep = Preprocessor.from_dict(ckpt["prep"])
+    else:  # rete salvata dalla versione precedente (normalizzazione min-max, nessuna calibrazione)
+        prep = Scaler.from_dict(ckpt["scaler"])
+    n_in = prep.n_features if uses_context(kind) else prep.n_base
+    model = build_model(kind, meta.get("enc1", 25), meta.get("enc2", 25), n_in)
+    model.load_state_dict(ckpt["state"])
+    if "decision" in ckpt:
+        decision = Decision.from_dict(ckpt["decision"])
+    else:
+        decision = Decision(bias=np.asarray(ckpt.get("bias", [0.0] * N_CLASSES), dtype=np.float32))
+    return model, prep, decision, meta
+
+
+def saved_models(dataset: str) -> dict[str, dict | None]:
+    out: dict[str, dict | None] = {}
+    for kind in KINDS:
+        path = model_path(dataset, kind)
+        if path.exists():
+            out[kind] = torch.load(path, map_location="cpu", weights_only=True)["meta"]
+        else:
+            out[kind] = None
+    return out
+
+
+def test_saved(dataset: str, kind: str, balance: bool, group: bool) -> dict:
+    """Testa l'ultima rete salvata sullo stesso split con cui e' stata addestrata (le reti vecchie: ``time``)."""
+    model, prep, decision, meta = load_model(dataset, kind)
+    split = data.split_dataset(dataset, balance, meta.get("split", "time"))
+    result = evaluate(kind, model, prep, decision, split, group, meta.get("seq_len", SEQ_LEN))
+    result["meta"] = meta
+    return result
+
+
+# --------------------------------------------------------------------------- #
+# Punteggi, test e metriche
+# --------------------------------------------------------------------------- #
+def scores_at(kind: str, model, z: np.ndarray, seg_start: np.ndarray | None, positions: np.ndarray,
+              seq_len: int = SEQ_LEN) -> np.ndarray:
+    """Punteggi per classe (N,3), uno per secondo, nelle posizioni (contigue) ``positions`` della serie ``z``.
+
+    Reti MSE: uscite lineari. Reti con cross-entropy: log-probabilita'. CNN e LSTM con sequenze leggono la
+    finestra causale che termina in ogni posizione.
+    """
+    model.eval()
+    positions = np.asarray(positions, dtype=np.int64)
+    seg = torch.from_numpy(np.zeros(len(z), dtype=np.int64) if seg_start is None else seg_start)
+    zt = torch.from_numpy(z)
+    out = []
+    with torch.no_grad():
+        if kind == "delays":
+            xc, *_ = chunk_series(z[positions], np.zeros(len(positions), dtype=np.int64))
+            return model(xc).reshape(-1, N_CLASSES)[:len(positions)].numpy()
+        for i in range(0, len(positions), EVAL_BATCH):
+            idx = torch.from_numpy(positions[i:i + EVAL_BATCH])
+            if kind == "cnn":
+                o = model(causal_windows(zt, idx, WINDOW, seg).transpose(1, 2).unsqueeze(1))
+            elif kind == "lstm":
+                o = model(causal_windows(zt, idx, seq_len, seg) if seq_len > 1 else zt[idx].unsqueeze(1))
+            else:
+                o = model(zt[idx])
+            out.append(o if kind in MSE_KINDS else F.log_softmax(o, dim=1))
+    return torch.cat(out).numpy() if out else np.zeros((0, N_CLASSES), dtype=np.float32)
+
+
+def split_scores(kind: str, model, prep, split: Split, part: str = "test",
+                 seq_len: int = SEQ_LEN) -> tuple[np.ndarray, np.ndarray]:
+    """Punteggi e classi vere del blocco ``val`` o ``test`` di uno split."""
+    seg = split.piece_start()
+    z = prep(split.x, context=uses_context(kind), seg_start=seg)
+    sl = split.val if part == "val" else split.test
+    return scores_at(kind, model, z, seg, np.arange(sl.start, sl.stop), seq_len), split.y[sl]
+
+
+def predict_scores(kind: str, model, x: np.ndarray, y: np.ndarray, seq_len: int = SEQ_LEN):
+    """Punteggi per una serie contigua gia' preprocessata e classi vere allineate."""
+    return scores_at(kind, model, x, None, np.arange(len(x)), seq_len), y
+
+
 def group_filter(pred: np.ndarray, window: int = 10, min_equal: int = 9) -> np.ndarray:
     """Modalita' "Group": un punto resta valido solo se almeno 9 dei 10 punti
     consecutivi coincidono, altrimenti viene riportato a interictale."""
@@ -396,6 +557,73 @@ def group_filter(pred: np.ndarray, window: int = 10, min_equal: int = 9) -> np.n
 
 def _rising_edges(mask: np.ndarray) -> int:
     return int((np.diff(mask.astype(np.int8)) == 1).sum())
+
+
+def _runs(mask: np.ndarray) -> np.ndarray:
+    """(inizio, fine esclusa) di ogni tratto consecutivo a True."""
+    d = np.diff(np.concatenate([[0], mask.astype(np.int8), [0]]))
+    return np.stack([np.flatnonzero(d == 1), np.flatnonzero(d == -1)], axis=1)
+
+
+def _alarms(mask: np.ndarray, merge_gap: int) -> np.ndarray:
+    """Allarmi = tratti di predizione positiva; quelli separati da meno di ``merge_gap`` s si fondono."""
+    runs = _runs(mask)
+    if len(runs) == 0:
+        return runs
+    merged = [list(runs[0])]
+    for s, e in runs[1:]:
+        if s - merged[-1][1] < merge_gap:
+            merged[-1][1] = e
+        else:
+            merged.append([s, e])
+    return np.asarray(merged)
+
+
+def event_metrics(pred: np.ndarray, true: np.ndarray, merge_gap: int = MERGE_GAP_S) -> dict:
+    """Metriche per crisi, come si valuta un sistema di allerta (1 punto = 1 secondo).
+
+    * prediction: una crisi e' prevista se nel suo pre-ictale (fino a 15 min prima) c'e' almeno un punto
+      predetto pre-ictale; anticipo = secondi fra il primo e l'inizio della crisi;
+    * detection: una crisi e' rilevata se durante la crisi c'e' almeno un punto predetto ictale;
+      latenza = secondi dall'inizio della crisi;
+    * falsi allarmi: allarmi (tratti fusi se distanti < ``merge_gap`` s) che non toccano nessun punto della
+      classe vera corrispondente (per la prediction vale anche la crisi stessa), per ora di interictale.
+    """
+    seizures = _runs(true == ICTAL)
+    inter_h = float((true == INTERICTAL).sum()) / 3600
+    pre_n = pre_hit = 0
+    anticipation, latency = [], []
+    det_hit = 0
+    for s, e in seizures:
+        p = s
+        while p > 0 and true[p - 1] == PREICTAL:
+            p -= 1
+        if p < s:
+            pre_n += 1
+            hits = np.flatnonzero(pred[p:s] == PREICTAL)
+            if len(hits):
+                pre_hit += 1
+                anticipation.append(float(s - (p + hits[0])))
+        hits = np.flatnonzero(pred[s:e] == ICTAL)
+        if len(hits):
+            det_hit += 1
+            latency.append(float(hits[0]))
+
+    def false_alarms(cls: int, ok: np.ndarray) -> int:
+        return int(sum(1 for s, e in _alarms(pred == cls, merge_gap) if not ok[s:e].any()))
+
+    fa_pre = false_alarms(PREICTAL, (true == PREICTAL) | (true == ICTAL))
+    fa_ict = false_alarms(ICTAL, true == ICTAL)
+    per_h = lambda k: k / inter_h if inter_h > 0 else None  # noqa: E731
+    return {
+        "interictal_hours": round(inter_h, 2),
+        "preictal": {"seizures": pre_n, "predicted": pre_hit, "sensitivity": _ratio(pre_hit, pre_n),
+                     "false_alarms": fa_pre, "fa_per_hour": per_h(fa_pre),
+                     "mean_anticipation_s": float(np.mean(anticipation)) if anticipation else None},
+        "ictal": {"seizures": int(len(seizures)), "detected": det_hit, "sensitivity": _ratio(det_hit, len(seizures)),
+                  "false_alarms": fa_ict, "fa_per_hour": per_h(fa_ict),
+                  "mean_latency_s": float(np.mean(latency)) if latency else None},
+    }
 
 
 def _ratio(num: int, den: int) -> float | None:
@@ -425,7 +653,8 @@ def class_metrics(pred: np.ndarray, true: np.ndarray, cls: int, score: np.ndarra
 
 def build_timeline(pred: np.ndarray, true: np.ndarray, kind: str, max_bins: int = 300) -> dict:
     """Serie vero/predetto ridotte a ~300 celle; per ogni cella vale la classe piu'
-    grave (ictale > pre-ictale > interictale), cosi' gli eventi brevi restano visibili."""
+    grave (ictale > pre-ictale > interictale), cosi' gli eventi brevi restano visibili.
+    Tutte le reti, CNN compresa, producono una predizione al secondo."""
     n = len(true)
     size = max(1, -(-n // max_bins))
     bins = -(-n // size)
@@ -434,23 +663,29 @@ def build_timeline(pred: np.ndarray, true: np.ndarray, kind: str, max_bins: int 
     def reduce(a: np.ndarray) -> list[int]:
         return np.pad(a, (0, pad)).reshape(bins, size).max(axis=1).astype(int).tolist()
 
-    return {"bins": bins, "points_per_bin": size, "unit": "window" if kind == "cnn" else "second",
+    return {"bins": bins, "points_per_bin": size, "unit": "second",
             "true": reduce(true), "pred": reduce(pred)}
 
 
-def evaluate(kind: str, model, prep, bias: np.ndarray, split: Split, group: bool) -> dict:
-    z = prep(split.x, context=uses_context(kind))
-    scores, true = predict_scores(kind, model, z[split.test], split.y[split.test])
-    pred = (scores + bias).argmax(axis=1)
+def evaluate(kind: str, model, prep, decision: Decision | np.ndarray, split: Split, group: bool,
+             seq_len: int = SEQ_LEN) -> dict:
+    if not isinstance(decision, Decision):  # bias della versione precedente
+        decision = Decision(bias=np.asarray(decision, dtype=np.float32))
+    scores, true = split_scores(kind, model, prep, split, "test", seq_len)
+    seg_test = split.piece_start()[split.test] - split.n_train
+    evidence = decision.evidence(kind, scores, seg_test)
+    pred = decision.predict(evidence)
     if group:
         pred = group_filter(pred)
     result = {
-        "preictal": class_metrics(pred, true, PREICTAL, scores[:, PREICTAL]),
-        "ictal": class_metrics(pred, true, ICTAL, scores[:, ICTAL]),
-        "interictal": class_metrics(pred, true, INTERICTAL, scores[:, INTERICTAL]),
+        "preictal": class_metrics(pred, true, PREICTAL, evidence[:, PREICTAL]),
+        "ictal": class_metrics(pred, true, ICTAL, evidence[:, ICTAL]),
+        "interictal": class_metrics(pred, true, INTERICTAL, evidence[:, INTERICTAL]),
+        "events": event_metrics(pred, true),
         "n_test": int(len(true)),
         "support": {n: int((true == i).sum()) for i, n in enumerate(data.CLASS_NAMES)},
         "group": group,
+        "decision": decision.to_dict(),
         "timeline": build_timeline(pred, true, kind),
     }
     if group:

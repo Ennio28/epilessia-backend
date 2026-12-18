@@ -236,6 +236,16 @@ class Split:
     fit_idx: np.ndarray      # indici usati per addestrare (bilanciati se richiesto)
     n_fit_block: int         # fine del blocco di fit (naturale, non bilanciato)
     n_train: int             # fine del blocco di training (= inizio del test)
+    # inizio di ogni pezzo contiguo di registrazione (None = una sola serie). Serve al dataset combinato:
+    # contesto temporale, finestre e smoothing non devono attraversare il confine fra due pezzi.
+    starts: np.ndarray | None = None
+
+    def piece_start(self) -> np.ndarray:
+        """Per ogni posizione, l'indice d'inizio del pezzo contiguo a cui appartiene."""
+        n = len(self.y)
+        if self.starts is None:
+            return np.zeros(n, dtype=np.int64)
+        return self.starts[np.searchsorted(self.starts, np.arange(n), side="right") - 1].astype(np.int64)
 
     @property
     def val(self) -> slice:
@@ -260,36 +270,73 @@ class Split:
     def y_test(self) -> np.ndarray: return self.y[self.test]
 
 
-def make_split(feats: np.ndarray, trg: np.ndarray, balance: bool) -> Split:
-    """75% iniziale per il training (di cui l'ultimo 20% per la validazione), 25% finale per il test.
+SPLIT_MODES = ("time", "seizures")
+
+
+def seizure_cuts(trg: np.ndarray) -> tuple[int, int] | None:
+    """Confini fit|validazione e validazione|test scelti per numero di crisi (25% delle crisi al test,
+    20% delle restanti alla validazione, almeno una per blocco). Ogni confine cade nell'intervallo fra due
+    crisi, a meta' strada fra la fine del post-ictale e l'inizio del pre-ictale successivo; se le crisi sono
+    troppo vicine si taglia alla fine della crisi precedente. None se le crisi sono meno di 3."""
+    starts, ends = seizure_bounds(trg)
+    k = len(starts)
+    if k < 3:
+        return None
+    n_test = max(1, int(round(k * (1 - TRAIN_RATIO))))
+    n_val = max(1, int(round((k - n_test) * VAL_RATIO)))
+    n_fit = k - n_test - n_val
+    if n_fit < 1:
+        return None
+
+    def cut(i: int) -> int:  # confine subito prima della crisi i
+        lo, hi = int(ends[i - 1]) + POST_LEN, int(starts[i]) - PRE_LEN
+        return (lo + hi) // 2 if hi > lo else max(int(ends[i - 1]), hi)
+
+    return cut(n_fit), cut(n_fit + n_val)
+
+
+def _fit_indices(trg: np.ndarray, n_fit: int, balance: bool) -> np.ndarray:
+    if not balance:
+        return np.arange(n_fit)
+    zone = np.zeros(n_fit, dtype=bool)
+    starts, ends = seizure_bounds(trg)
+    for s, e in zip(starts, ends):
+        if s < n_fit:
+            zone[max(0, s - PRE_LEN):min(n_fit, e + POST_LEN)] = True
+    candidates = np.flatnonzero(~zone)
+    k = min(len(candidates), int(zone.sum()))
+    picked = candidates[np.linspace(0, len(candidates) - 1, k).astype(int)] if k else candidates[:0]
+    return np.sort(np.concatenate([np.flatnonzero(zone), picked]))
+
+
+def make_split(feats: np.ndarray, trg: np.ndarray, balance: bool, mode: str = "time") -> Split:
+    """Divide la registrazione in blocchi cronologici fit | validazione | test.
+
+    * ``time`` (come l'originale): 75% iniziale per il training (di cui l'ultimo 20% per la validazione),
+      25% finale per il test; i dati dopo l'ultimo post-ictale vengono scartati.
+    * ``seizures``: confini scelti per numero di crisi (``seizure_cuts``), cosi' validazione e test
+      contengono sempre almeno una crisi; il test arriva fino alla fine della registrazione, perche' le
+      ore interictali finali servono a stimare i falsi allarmi. Con meno di 3 crisi si usa ``time``.
 
     Con ``balance`` il fit contiene tutti i campioni "di crisi" (pre-ictale, ictale e i 300 punti
     post-ictali) piu' un ugual numero di interictali presi a intervalli regolari. La validazione
     e il test non vengono mai bilanciati.
     """
+    if mode not in SPLIT_MODES:
+        raise ValueError(f"Split sconosciuto: {mode}")
     labels = index_target(trg)
-    ictal_pos = np.flatnonzero(labels == ICTAL)
     n = len(labels)
-    end = min(int(ictal_pos[-1]) + POST_LEN + 1, n)  # niente dati dopo l'ultimo post-ictale
-    n_train = int(round(end * TRAIN_RATIO))
-    if n_train < 10 or end - n_train < 1:
-        raise ValueError("Dataset troppo corto per essere diviso in train/test")
-    n_fit = int(n_train * (1 - VAL_RATIO))
-
-    if balance:
-        zone = np.zeros(n_fit, dtype=bool)
-        starts, ends = seizure_bounds(trg)
-        for s, e in zip(starts, ends):
-            if s < n_fit:
-                zone[max(0, s - PRE_LEN):min(n_fit, e + POST_LEN)] = True
-        candidates = np.flatnonzero(~zone)
-        k = min(len(candidates), int(zone.sum()))
-        picked = candidates[np.linspace(0, len(candidates) - 1, k).astype(int)] if k else candidates[:0]
-        fit_idx = np.sort(np.concatenate([np.flatnonzero(zone), picked]))
+    cuts = seizure_cuts(trg) if mode == "seizures" else None
+    if cuts:
+        end, (n_fit, n_train) = n, cuts
     else:
-        fit_idx = np.arange(n_fit)
-
-    return Split(feats[:end], labels[:end], fit_idx, n_fit, n_train)
+        ictal_pos = np.flatnonzero(labels == ICTAL)
+        end = min(int(ictal_pos[-1]) + POST_LEN + 1, n)  # niente dati dopo l'ultimo post-ictale
+        n_train = int(round(end * TRAIN_RATIO))
+        if n_train < 10 or end - n_train < 1:
+            raise ValueError("Dataset troppo corto per essere diviso in train/test")
+        n_fit = int(n_train * (1 - VAL_RATIO))
+    return Split(feats[:end], labels[:end], _fit_indices(trg, n_fit, balance), n_fit, n_train)
 
 
 def _robust_normalize(x: np.ndarray, ref: np.ndarray) -> np.ndarray:
@@ -299,7 +346,7 @@ def _robust_normalize(x: np.ndarray, ref: np.ndarray) -> np.ndarray:
     return ((x - med) / mad).astype(np.float32)
 
 
-def combined_split(balance: bool, ids: list[str] | None = None) -> Split:
+def combined_split(balance: bool, ids: list[str] | None = None, mode: str = "time") -> Split:
     """Tutti i pazienti insieme, senza mescolare passato e futuro di nessuno.
 
     Ogni paziente viene diviso con ``make_split`` (fit | validazione | test cronologici) e normalizzato
@@ -314,7 +361,7 @@ def combined_split(balance: bool, ids: list[str] | None = None) -> Split:
                                "test_x": [], "test_y": []}
     offset = 0
     for pid in ids:
-        s = make_split(*load_dataset(pid), balance)
+        s = make_split(*load_dataset(pid), balance, mode)
         x = _robust_normalize(s.x, s.x[:s.n_fit_block])
         blocks["fit_x"].append(x[:s.n_fit_block])
         blocks["fit_y"].append(s.y[:s.n_fit_block])
@@ -326,16 +373,18 @@ def combined_split(balance: bool, ids: list[str] | None = None) -> Split:
         offset += s.n_fit_block
     n_fit = offset
     n_train = n_fit + sum(len(v) for v in blocks["val_y"])
-    x = np.concatenate(blocks["fit_x"] + blocks["val_x"] + blocks["test_x"])
+    pieces = blocks["fit_x"] + blocks["val_x"] + blocks["test_x"]
+    x = np.concatenate(pieces)
     y = np.concatenate(blocks["fit_y"] + blocks["val_y"] + blocks["test_y"])
-    return Split(x, y, np.concatenate(blocks["fit_idx"]), n_fit, n_train)
+    starts = np.unique(np.cumsum([0] + [len(p) for p in pieces])[:-1])  # ogni pezzo e' un solo paziente
+    return Split(x, y, np.concatenate(blocks["fit_idx"]), n_fit, n_train, starts)
 
 
-def split_dataset(dataset_id: str, balance: bool) -> Split:
+def split_dataset(dataset_id: str, balance: bool, mode: str = "time") -> Split:
     """Split train/validazione/test di un dataset (anche quello combinato)."""
     if dataset_id == COMBINED_ID:
-        return combined_split(balance)
-    return make_split(*load_dataset(dataset_id), balance)
+        return combined_split(balance, mode=mode)
+    return make_split(*load_dataset(dataset_id), balance, mode)
 
 
 @dataclass
@@ -351,7 +400,7 @@ class Scaler:
 
     n_features = n_base
 
-    def __call__(self, x: np.ndarray, *, context: bool = True) -> np.ndarray:
+    def __call__(self, x: np.ndarray, *, context: bool = True, seg_start=None) -> np.ndarray:
         return ((x - self.lo) / (self.hi - self.lo + 1e-8)).astype(np.float32)
 
     @classmethod

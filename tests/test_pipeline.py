@@ -66,7 +66,7 @@ def test_timeline_keeps_most_severe_class_per_bin():
     assert t["bins"] == 100 and t["points_per_bin"] == 10
     assert max(t["pred"]) == ICTAL and max(t["true"]) == INTERICTAL
     assert t["unit"] == "second"
-    assert pipeline.build_timeline(pred, true, "cnn")["unit"] == "window"
+    assert pipeline.build_timeline(pred, true, "cnn")["unit"] == "second"  # anche la CNN: 1 predizione al secondo
 
 
 def test_timeline_short_series_is_not_padded_into_extra_classes():
@@ -219,8 +219,8 @@ def test_context_and_calibration_can_be_disabled(tiny):
     r = pipeline.train(Job("t"), TrainOptions(dataset=tiny, kind="lstm", epochs=1, context=False, calibrate=False))
     assert r["meta"]["context"] == [] and r["meta"]["calibrated"] is False
     assert r["meta"]["bias"] == [0.0, 0.0, 0.0]
-    model, prep, bias, _ = pipeline.load_model(tiny, "lstm")
-    assert prep.n_features == 29 and not bias.any()
+    model, prep, decision, _ = pipeline.load_model(tiny, "lstm")
+    assert prep.n_features == 29 and decision.thresholds is None and not decision.bias.any()
 
 
 def test_cnn_never_uses_context(tiny):

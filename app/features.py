@@ -21,23 +21,31 @@ import numpy as np
 ContextOp = tuple[str, int]
 
 
-def causal_mean(x: np.ndarray, window: int) -> np.ndarray:
-    """Media mobile causale (finestra espansa all'inizio della serie)."""
-    c = np.cumsum(np.vstack([np.zeros((1, x.shape[1]), dtype=np.float64), x]), axis=0)
-    idx = np.arange(1, len(x) + 1)
+def causal_mean(x: np.ndarray, window: int, seg_start: np.ndarray | None = None) -> np.ndarray:
+    """Media mobile causale (finestra espansa all'inizio della serie).
+
+    ``seg_start[t]`` = inizio del pezzo contiguo che contiene t: la media non guarda oltre quel punto.
+    """
+    squeeze = x.ndim == 1
+    x2 = x[:, None] if squeeze else x
+    c = np.cumsum(np.vstack([np.zeros((1, x2.shape[1]), dtype=np.float64), x2]), axis=0)
+    idx = np.arange(1, len(x2) + 1)
     lo = np.maximum(idx - window, 0)
-    return ((c[idx] - c[lo]) / (idx - lo)[:, None]).astype(np.float32)
+    if seg_start is not None:
+        lo = np.maximum(lo, seg_start)
+    out = ((c[idx] - c[lo]) / (idx - lo)[:, None]).astype(np.float32)
+    return out[:, 0] if squeeze else out
 
 
-def apply_context(x: np.ndarray, ops: tuple[ContextOp, ...]) -> np.ndarray:
+def apply_context(x: np.ndarray, ops: tuple[ContextOp, ...], seg_start: np.ndarray | None = None) -> np.ndarray:
     if not ops:
         return x
     parts = [x]
     for kind, w in ops:
         if kind == "mean":
-            parts.append(causal_mean(x, w))
+            parts.append(causal_mean(x, w, seg_start))
         elif kind == "detrend":
-            parts.append(x - causal_mean(x, w))
+            parts.append(x - causal_mean(x, w, seg_start))
         else:
             raise ValueError(f"Operazione di contesto sconosciuta: {kind}")
     return np.hstack(parts)
@@ -64,10 +72,11 @@ class Preprocessor:
         z = np.arcsinh((x - self.median) / self.mad)
         return ((z - self.mean) / self.std).astype(np.float32)
 
-    def __call__(self, x: np.ndarray, *, context: bool = True) -> np.ndarray:
-        """``x`` deve essere una serie temporale contigua (il contesto guarda indietro nel tempo)."""
+    def __call__(self, x: np.ndarray, *, context: bool = True, seg_start: np.ndarray | None = None) -> np.ndarray:
+        """``x`` deve essere una serie temporale contigua (il contesto guarda indietro nel tempo), oppure
+        piu' pezzi contigui con ``seg_start`` (vedi ``Split.piece_start``)."""
         z = self.base(x)
-        return apply_context(z, self.context) if context else z
+        return apply_context(z, self.context, seg_start) if context else z
 
     @property
     def n_base(self) -> int:
