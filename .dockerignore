@@ -1,0 +1,13 @@
+.git
+.github
+.venv
+.env
+.env.*
+!.env.sample
+__pycache__
+.pytest_cache
+data
+saved_models
+*.db
+*.db-journal
+tests

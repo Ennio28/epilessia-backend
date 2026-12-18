@@ -7,12 +7,13 @@ API FastAPI + PyTorch per rilevare (*detection*) e prevedere (*prediction*) cris
 ## Comandi
 
 ```bash
-pip install -r requirements.txt                    # Python 3.12 (.python-version)
-python -m uvicorn app.main:app --port 8000         # API + UI se frontend/dist esiste
-python -m pytest                                   # ~15 s; usa cartelle e db temporanei
+uv sync                                            # Python 3.12 (.python-version) + dipendenze da uv.lock
+uv run uvicorn app.main:app --port 8000            # API + UI se frontend/dist esiste
+uv run pytest                                      # ~20 s; usa cartelle e db temporanei
+docker compose up -d --build                       # API + PostgreSQL in container
 ```
 
-`torch` e' pesante: l'installazione richiede tempo. Eseguire sempre `pytest` dopo modifiche a `app/` e prima di chiudere un lavoro.
+`torch` e' pesante: l'installazione richiede tempo. Eseguire sempre `uv run pytest` dopo modifiche a `app/` e prima di chiudere un lavoro.
 
 ## Struttura (`app/`)
 

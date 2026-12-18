@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      # Database usa e getta: i test PostgreSQL svuotano le tabelle pg_*
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: epilessia
+          POSTGRES_PASSWORD: epilessia
+          POSTGRES_DB: epilessia_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U epilessia"
+          --health-interval 5s
+          --health-retries 10
+    env:
+      EPILESSIA_PG_TEST_URL: postgresql://epilessia:epilessia@127.0.0.1:5432/epilessia_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - run: uv sync --locked
+      - run: uv run python -m pytest -q

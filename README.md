@@ -11,11 +11,16 @@ TP/TN/FP/FN, sensibilita', specificita' e AUC per predizione (pre-ictale) e dete
 
 ## Avvio
 
-Serve Python 3.12.
+Serve [uv](https://docs.astral.sh/uv/) (installa da solo Python 3.12 e le dipendenze).
 
 ```bash
-pip install -r requirements.txt
-python -m uvicorn app.main:app --port 8000
+uv run uvicorn app.main:app --port 8000
+```
+
+Con Docker (API + PostgreSQL; i `.mat` si leggono da `./data`):
+
+```bash
+docker compose up -d --build
 ```
 
 Frontend in sviluppo (proxy su :8000): vedi il README del repo frontend. In alternativa clona il frontend **accanto** a
@@ -82,7 +87,7 @@ Se il server non e' raggiungibile le rotte `/api/pg/*` rispondono 503. L'URL si 
 ## Test
 
 ```bash
-python -m pytest        # dati, metriche, training delle 5 reti, db, API
+uv run pytest           # dati, metriche, training delle 5 reti, db, API
 ```
 
 I test usano cartelle e database temporanei: non toccano dataset, reti salvate e storico reali. I test PostgreSQL vengono
@@ -205,3 +210,8 @@ In ordine di impatto atteso:
    E' una differenza voluta rispetto al MATLAB, quindi va proposta come opzione e non come correzione.
 6. **Valutazione completa**: 5 reti × 5 dataset con 50 epoche, con e senza contesto e calibrazione, ripetuta su piu' seed.
 7. Nel dataset `all`, calcolare le feature di contesto separatamente per ciascun paziente.
+
+## Licenza
+
+[Apache License 2.0](LICENSE). Il copyright resta dell'autore (Ennio28): il codice si puo' usare e modificare,
+mantenendo l'avviso di copyright e la licenza e indicando le modifiche apportate.

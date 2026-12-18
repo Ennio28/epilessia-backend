@@ -1,7 +1,24 @@
-# PostgreSQL locale per le API /api/pg/...   ->   docker compose up -d
-# URL di default dell'app: postgresql://epilessia:epilessia@127.0.0.1:5432/epilessia
+# API + PostgreSQL   ->   docker compose up -d --build   (API su http://127.0.0.1:8000)
+# Solo PostgreSQL per sviluppo locale con uv   ->   docker compose up -d postgres
+# URL di default dell'app fuori da Docker: postgresql://epilessia:epilessia@127.0.0.1:5432/epilessia
 # (si cambia con la variabile d'ambiente EPILESSIA_PG_URL)
 services:
+  api:
+    build: .
+    restart: unless-stopped
+    environment:
+      EPILESSIA_PG_URL: postgresql://epilessia:epilessia@postgres:5432/epilessia
+    ports:
+      - "127.0.0.1:8000:8000"   # solo localhost
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ./data:/srv/backend/data              # i .mat restano fuori dall'immagine (anche upload dalla UI)
+      - epilessia-models:/srv/backend/saved_models
+      - epilessia-state:/srv/backend/state  # storico SQLite
+      # Facoltativo, UI gia' compilata: - ../frontend/dist:/srv/frontend/dist:ro
+
   postgres:
     image: postgres:16
     restart: unless-stopped
@@ -20,3 +37,5 @@ services:
 
 volumes:
   epilessia-pg:
+  epilessia-models:
+  epilessia-state:
