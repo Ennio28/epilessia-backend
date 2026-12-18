@@ -25,6 +25,11 @@ questa cartella con il nome `frontend` ed esegui `npm run build`: il backend ser
 
 Metti i file `.mat` (variabili `FeatVectSel` N×29 e `Trg` N×1 di 0/1) in `data/` (es. `54802.mat`) oppure caricali dalla UI.
 Sono supportati anche i `.mat` MATLAB v7.3 (serve `h5py`). Il dataset **Synthetic demo** e' sempre disponibile.
+
+Con almeno due pazienti compare anche il dataset **All patients** (id `all`): ogni paziente viene diviso nel tempo
+per conto suo (fit | validazione | test) e normalizzato sul proprio blocco di fit (mediana/MAD), poi si concatenano
+tutti i fit, tutte le validazioni e tutti i test. Il test contiene quindi la parte finale di ogni paziente.
+
 La cartella `data/` non e' versionata: i file possono contenere dati sanitari.
 
 ## Reti

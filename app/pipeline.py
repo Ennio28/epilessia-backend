@@ -173,8 +173,7 @@ def train(job: Job, opts: TrainOptions) -> dict:
     if kind == "autoencoder" and opts.enc2 > opts.enc1:
         raise ValueError("Number of features in the first encoder cannot be lower than in the second encoder")
 
-    feats, trg = data.load_dataset(opts.dataset)
-    split = data.make_split(feats, trg, opts.balance)
+    split = data.split_dataset(opts.dataset, opts.balance)
 
     context = DEFAULT_CONTEXT if (opts.context and uses_context(kind)) else ()
     prep = Preprocessor.fit(split.x[:split.n_fit_block], context)
@@ -311,8 +310,7 @@ def saved_models(dataset: str) -> dict[str, dict | None]:
 
 def test_saved(dataset: str, kind: str, balance: bool, group: bool) -> dict:
     model, prep, bias, meta = load_model(dataset, kind)
-    feats, trg = data.load_dataset(dataset)
-    result = evaluate(kind, model, prep, bias, data.make_split(feats, trg, balance), group)
+    result = evaluate(kind, model, prep, bias, data.split_dataset(dataset, balance), group)
     result["meta"] = meta
     return result
 

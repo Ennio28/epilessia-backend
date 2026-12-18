@@ -95,6 +95,12 @@ def test_test_endpoint_requires_a_saved_network_then_works_and_is_recorded():
     assert runs[0]["classification"] == "group"
 
 
+def test_test_run_records_how_the_network_was_trained_not_the_request_flag():
+    train(balance=True)
+    assert client.post("/api/test", json={"dataset": "synthetic", "network": "multilayer", "balance": False}).status_code == 200
+    assert client.get("/api/runs").json()[0]["balance"] is True
+
+
 def test_models_endpoint_reports_saved_networks():
     assert client.get("/api/models", params={"dataset": "synthetic"}).json()["multilayer"] is None
     train()

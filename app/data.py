@@ -30,6 +30,7 @@ INTERICTAL, PREICTAL, ICTAL = 0, 1, 2
 CLASS_NAMES = ("interictal", "preictal", "ictal")
 
 SYNTHETIC_ID = "synthetic"
+COMBINED_ID = "all"   # dataset virtuale: tutti i pazienti di DATA_DIR insieme (vedi combined_split)
 _ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
 
 
@@ -153,21 +154,44 @@ def _load_cached(dataset_id: str, mtime: float) -> tuple[np.ndarray, np.ndarray]
 def load_dataset(dataset_id: str) -> tuple[np.ndarray, np.ndarray]:
     if dataset_id == SYNTHETIC_ID:
         return _load_cached(dataset_id, 0.0)
+    if dataset_id == COMBINED_ID:
+        raise ValueError("Il dataset combinato non e' una serie unica: usa split_dataset()")
     path = dataset_path(dataset_id)
     if not path.exists():
         raise FileNotFoundError(f"Dataset '{dataset_id}' non trovato")
     return _load_cached(dataset_id, path.stat().st_mtime)
 
 
+def patient_ids() -> list[str]:
+    """Dataset su file (pazienti reali), in ordine alfabetico."""
+    return [p.stem for p in sorted(DATA_DIR.glob("*.mat"))
+            if valid_id(p.stem) and p.stem not in (SYNTHETIC_ID, COMBINED_ID)]
+
+
+def dataset_exists(dataset_id: str) -> bool:
+    if dataset_id == SYNTHETIC_ID:
+        return True
+    if dataset_id == COMBINED_ID:
+        return len(patient_ids()) >= 2
+    return valid_id(dataset_id) and dataset_path(dataset_id).exists()
+
+
 def list_datasets() -> list[dict]:
     out = [{"id": SYNTHETIC_ID, "name": "Synthetic demo", "source": "synthetic"}]
-    for p in sorted(DATA_DIR.glob("*.mat")):
-        if valid_id(p.stem) and p.stem != SYNTHETIC_ID:
-            out.append({"id": p.stem, "name": f"Patient {p.stem}", "source": "file"})
+    patients = patient_ids()
+    out += [{"id": p, "name": f"Patient {p}", "source": "file"} for p in patients]
+    if len(patients) >= 2:
+        out.append({"id": COMBINED_ID, "name": f"All patients ({len(patients)})", "source": "combined",
+                    "patients": patients})
     return out
 
 
-def dataset_info(dataset_id: str) -> dict:
+def _mtime(dataset_id: str) -> float:
+    return 0.0 if dataset_id == SYNTHETIC_ID else dataset_path(dataset_id).stat().st_mtime
+
+
+@lru_cache(maxsize=32)
+def _info_cached(dataset_id: str, mtime: float) -> dict:
     feats, trg = load_dataset(dataset_id)
     starts, _ = seizure_bounds(trg)
     labels = index_target(trg)
@@ -177,6 +201,21 @@ def dataset_info(dataset_id: str) -> dict:
         "hours": round(len(trg) / 3600, 1),
         "class_counts": {n: int((labels == i).sum()) for i, n in enumerate(CLASS_NAMES)},
     }
+
+
+def dataset_info(dataset_id: str) -> dict:
+    """Statistiche del dataset, in cache per (id, mtime): l'elenco non rilegge tutti i .mat a ogni chiamata."""
+    if dataset_id == COMBINED_ID:
+        parts = [dataset_info(p) for p in patient_ids()]
+        return {
+            "samples": sum(p["samples"] for p in parts),
+            "seizures": sum(p["seizures"] for p in parts),
+            "hours": round(sum(p["samples"] for p in parts) / 3600, 1),
+            "class_counts": {n: sum(p["class_counts"][n] for p in parts) for n in CLASS_NAMES},
+        }
+    if dataset_id != SYNTHETIC_ID and not dataset_path(dataset_id).exists():
+        raise FileNotFoundError(f"Dataset '{dataset_id}' non trovato")
+    return dict(_info_cached(dataset_id, _mtime(dataset_id)))
 
 
 # --------------------------------------------------------------------------- #
@@ -251,6 +290,52 @@ def make_split(feats: np.ndarray, trg: np.ndarray, balance: bool) -> Split:
         fit_idx = np.arange(n_fit)
 
     return Split(feats[:end], labels[:end], fit_idx, n_fit, n_train)
+
+
+def _robust_normalize(x: np.ndarray, ref: np.ndarray) -> np.ndarray:
+    """(x - mediana) / MAD con le statistiche di ``ref``: rende confrontabili pazienti con scale diverse."""
+    med = np.median(ref, axis=0)
+    mad = np.median(np.abs(ref - med), axis=0) + 1e-6
+    return ((x - med) / mad).astype(np.float32)
+
+
+def combined_split(balance: bool, ids: list[str] | None = None) -> Split:
+    """Tutti i pazienti insieme, senza mescolare passato e futuro di nessuno.
+
+    Ogni paziente viene diviso con ``make_split`` (fit | validazione | test cronologici) e normalizzato
+    con le statistiche del *proprio* blocco di fit; poi si concatenano tutti i fit, tutte le validazioni
+    e tutti i test. Il test contiene cosi' la parte finale di ogni paziente. Le etichette restano quelle
+    di ciascun paziente (nessuna crisi "finta" ai punti di giunzione).
+    """
+    ids = patient_ids() if ids is None else ids
+    if len(ids) < 2:
+        raise ValueError("Servono almeno due dataset di pazienti per il dataset combinato")
+    blocks: dict[str, list] = {"fit_x": [], "fit_y": [], "fit_idx": [], "val_x": [], "val_y": [],
+                               "test_x": [], "test_y": []}
+    offset = 0
+    for pid in ids:
+        s = make_split(*load_dataset(pid), balance)
+        x = _robust_normalize(s.x, s.x[:s.n_fit_block])
+        blocks["fit_x"].append(x[:s.n_fit_block])
+        blocks["fit_y"].append(s.y[:s.n_fit_block])
+        blocks["fit_idx"].append(s.fit_idx + offset)
+        blocks["val_x"].append(x[s.val])
+        blocks["val_y"].append(s.y[s.val])
+        blocks["test_x"].append(x[s.test])
+        blocks["test_y"].append(s.y[s.test])
+        offset += s.n_fit_block
+    n_fit = offset
+    n_train = n_fit + sum(len(v) for v in blocks["val_y"])
+    x = np.concatenate(blocks["fit_x"] + blocks["val_x"] + blocks["test_x"])
+    y = np.concatenate(blocks["fit_y"] + blocks["val_y"] + blocks["test_y"])
+    return Split(x, y, np.concatenate(blocks["fit_idx"]), n_fit, n_train)
+
+
+def split_dataset(dataset_id: str, balance: bool) -> Split:
+    """Split train/validazione/test di un dataset (anche quello combinato)."""
+    if dataset_id == COMBINED_ID:
+        return combined_split(balance)
+    return make_split(*load_dataset(dataset_id), balance)
 
 
 @dataclass

@@ -12,8 +12,8 @@ router = APIRouter(prefix="/api/pg", tags=["postgresql"])
 
 
 def _check_dataset_id(dataset_id: str) -> None:
-    if not data.valid_id(dataset_id) or dataset_id == data.SYNTHETIC_ID:
-        raise HTTPException(400, "Identificativo dataset non valido (il sintetico non ha file)")
+    if not data.valid_id(dataset_id) or dataset_id in (data.SYNTHETIC_ID, data.COMBINED_ID):
+        raise HTTPException(400, "Identificativo dataset non valido (sintetico e combinato non hanno file)")
 
 
 def _check_kind(kind: str) -> None:

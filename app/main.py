@@ -54,7 +54,7 @@ class TestRequest(BaseModel):
 def _check_dataset(dataset_id: str) -> None:
     if not data.valid_id(dataset_id):
         raise HTTPException(400, "Identificativo dataset non valido")
-    if dataset_id != data.SYNTHETIC_ID and not data.dataset_path(dataset_id).exists():
+    if not data.dataset_exists(dataset_id):
         raise HTTPException(404, f"Dataset '{dataset_id}' non trovato")
 
 
@@ -81,7 +81,7 @@ def get_datasets():
 async def upload_dataset(file: UploadFile = File(...)):
     stem = Path(file.filename or "").stem
     if not (file.filename or "").lower().endswith(".mat") or not data.valid_id(stem) \
-            or stem == data.SYNTHETIC_ID:
+            or stem in (data.SYNTHETIC_ID, data.COMBINED_ID):
         raise HTTPException(400, "Serve un file .mat con nome alfanumerico (es. 54802.mat)")
 
     with tempfile.NamedTemporaryFile(dir=DATA_DIR, suffix=".part", delete=False) as tmp:
@@ -150,8 +150,11 @@ def _record(action: str, req: TrainRequest | TestRequest, result: dict, **extra)
     """Salva l'esecuzione nello storico. Un errore del db non deve far perdere il risultato."""
     train = isinstance(req, TrainRequest)
     try:
+        # le reti sono salvate per (dataset, rete): un test usa sempre l'ultima, col bilanciamento
+        # con cui e' stata addestrata, che e' quello da registrare (non il flag della richiesta)
         return db.save_run(
-            action=action, dataset=req.dataset, network=req.network, balance=req.balance,
+            action=action, dataset=req.dataset, network=req.network,
+            balance=req.balance if train else bool(result["meta"].get("balance", req.balance)),
             specification=req.specification if train else result["meta"]["specification"],
             classification=req.classification, result=result,
             epochs=req.epochs if train else result["meta"].get("epochs"),

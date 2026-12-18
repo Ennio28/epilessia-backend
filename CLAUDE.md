@@ -18,6 +18,8 @@ python -m pytest                                   # ~15 s; usa cartelle e db te
 
 - `main.py` — API REST: dataset, `/api/train` (job in background), `/api/test`, `/api/runs`, `/api/jobs`, `/api/health`; serve `frontend/dist`.
 - `data.py` — lettura `.mat` (anche v7.3 con `h5py`), indicizzazione dei target, dataset sintetico, split.
+  Il dataset virtuale `all` (`COMBINED_ID`) non e' una serie unica: usare sempre `split_dataset()`, mai `load_dataset("all")`.
+  `dataset_info` e' in cache per (id, mtime).
 - `features.py` — feature di contesto temporale. `models.py` — le 5 reti. `pipeline.py` — training, test, metriche (Point/Group).
 - `jobs.py` — gestore dei training in background (stato, avanzamento, annullamento).
 - `db.py` — storico SQLite (`epilessia.db`). `pgdb.py` + `pg_api.py` — archivio **opzionale** PostgreSQL su `/api/pg/*`.
