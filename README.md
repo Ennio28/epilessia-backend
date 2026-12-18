@@ -28,12 +28,86 @@ questa cartella con il nome `frontend` ed esegui `npm run build`: il backend ser
 
 ## Dataset
 
-Metti i file `.mat` (variabili `FeatVectSel` N×29 e `Trg` N×1 di 0/1) in `data/` (es. `54802.mat`) oppure caricali dalla UI.
-Sono supportati anche i `.mat` MATLAB v7.3 (serve `h5py`). Il dataset **Synthetic demo** e' sempre disponibile.
+Un dataset e' la registrazione EEG di **un paziente**, gia' ridotta a un vettore di feature al secondo. I dati vengono dal
+database europeo EPILEPSIAE.
 
-Con almeno due pazienti compare anche il dataset **All patients** (id `all`): ogni paziente viene diviso nel tempo
-per conto suo (fit | validazione | test) e normalizzato sul proprio blocco di fit (mediana/MAD), poi si concatenano
-tutti i fit, tutte le validazioni e tutti i test. Il test contiene quindi la parte finale di ogni paziente.
+### File `.mat`
+
+Metti i file in `data/` (es. `data/54802.mat`) oppure caricali dalla UI. Il nome del file e' l'id del dataset
+(`[A-Za-z0-9_-]`, max 40 caratteri; `synthetic` e `all` sono riservati). Ogni file contiene due variabili:
+
+| Variabile | Forma | Contenuto |
+|---|---|---|
+| `FeatVectSel` | N×29 | una riga per secondo, una colonna per feature. Se arriva 29×N viene trasposta da sola |
+| `Trg` | N×1 | `1` mentre la crisi e' in corso (**ictale**), `0` altrove. Contiene solo 0 e 1 e almeno una crisi |
+
+Sono supportati anche i `.mat` MATLAB v7.3 (serve `h5py`). Il caricamento rifiuta file con forme diverse, NaN/Inf o senza
+crisi (`app/data.py`, `read_mat`).
+
+### Le 29 feature
+
+Sono potenze spettrali normalizzate (media nulla, varianza unitaria) di **un solo canale EEG
+intracranico** posto sul focus epilettico. Ogni vettore viene da una finestra di 2 s con il 50% di sovrapposizione, quindi
+si ottiene **1 vettore al secondo**. Le 29 bande, in Hz, coprono 0,5-512 Hz:
+
+`0,5-3` · `3-5` · `5-8` · `8-10` · `10-12` · `12-14` · `14-16` · `16-18` · `18-22` · `22-26` · `26-30` · `30-35` · `35-40` ·
+`40-48` · `52-60` · `60-70` · `70-80` · `80-90` · `90-98` · `102-125` · `125-148` · `152-175` · `175-198` · `202-248` ·
+`252-298` · `302-348` · `352-398` · `402-512` · `0,5-512` (banda totale). Le feature sono state estratte da Mojtaba Bandarabadi.
+
+Il backend non dipende dall'ordine delle colonne di `FeatVectSel`: le tratta come 29 feature anonime.
+
+### Le tre classi
+
+Il backend ricava la classe di ogni secondo da `Trg` (`index_target`, `app/data.py`). Gli indici sono 0-based; in MATLAB erano 1-3.
+
+| Classe | Indice | Quali secondi |
+|---|---:|---|
+| interictale | 0 | tutto il resto, **compresi i 300 s dopo ogni crisi** (post-ictale) |
+| pre-ictale | 1 | i 900 s (15 min) che precedono l'inizio di ogni crisi |
+| ictale | 2 | i secondi con `Trg = 1` |
+
+Se due crisi sono vicine, l'ictale ha la precedenza sul pre-ictale. L'interictale e' oltre il 90% dei punti, quindi le classi
+sono molto sbilanciate.
+
+### Pazienti
+
+I quattro pazienti usati finora (`data/` non e' versionata, vedi sotto). Ore e numero di crisi coincidono con quanto
+misurato dal backend (vedi la tabella della relazione piu' sotto).
+
+| Paziente | Registrazione | Crisi | Tipo di crisi |
+|---|---:|---:|---|
+| 44202 | 170,6 h | 22 | CP 19, UC 3 |
+| 54802 | 142,0 h | 31 | SP 25, SG 6 |
+| 63502 | 118,9 h | 19 | CP 15, UC 4 |
+| 112502 | 155,0 h | 14 | CP 4, SP 4, UC 6 |
+
+CP = parziale complessa, SP = parziale semplice, SG = secondariamente generalizzata, UC = non classificata.
+
+### Dataset speciali
+
+- **Synthetic demo** (`synthetic`): sempre disponibile, per chi non ha i dati EPILEPSIAE. Genera 14 crisi (durata 45-130 s,
+  intervalli di 2200-4200 s) con 29 feature "tipo spettro", deriva nel pre-ictale e variazione nell'ictale (`make_synthetic`).
+- **All patients** (`all`): compare con almeno due pazienti. Ogni paziente viene diviso nel tempo per conto suo (fit |
+  validazione | test) e normalizzato sul proprio blocco di fit (mediana/MAD), poi si concatenano tutti i fit, tutte le
+  validazioni e tutti i test. Il test contiene quindi la parte finale di ogni paziente. Non e' una serie unica: il backend
+  tiene i punti d'inizio di ogni paziente (`Split.starts`) perche' contesto temporale, finestre e smoothing non attraversino il
+  confine tra due pazienti (le feature di contesto a cavallo della giunzione sono pero' ancora contaminate, vedi la relazione).
+
+`GET /api/datasets` restituisce, per ognuno, `id`, `name`, `source` (`synthetic` / `file` / `combined`) e le statistiche
+`samples`, `seizures`, `hours` e `class_counts` (secondi per classe); per `all` anche l'elenco `patients`.
+
+### Split fit / validazione / test
+
+Ogni registrazione e' divisa in **blocchi cronologici** (`make_split`): niente rimescolamento, perche' passato e futuro non
+devono mischiarsi. Due modalita' (`split`):
+
+| Modalita' | Come taglia | Note |
+|---|---|---|
+| `seizures` (default di `POST /api/train`) | confini scelti per numero di crisi (25% al test, 20% delle restanti alla validazione, almeno una per blocco) | ogni taglio cade tra due crisi; il test arriva a fine registrazione; con meno di 3 crisi ricade su `time` |
+| `time` (come l'originale MATLAB) | 75% iniziale per il training, di cui l'ultimo 20% e' validazione; 25% finale test | i dati dopo l'ultimo post-ictale vengono scartati; validazione e test possono non avere crisi |
+
+Con `balance` il **fit** contiene tutti i secondi "di crisi" (pre-ictale, ictale e i 300 s post-ictali) piu' un ugual numero
+di interictali presi a intervalli regolari; validazione e test non vengono mai bilanciati.
 
 La cartella `data/` non e' versionata: i file possono contenere dati sanitari.
 
