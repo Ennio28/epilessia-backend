@@ -104,3 +104,104 @@ per esempio quello di `docker-compose.yml`.
 | `indexing_target.m`, `loadDataset.m` | `app/data.py` |
 | `train_NN.m` (5 reti) | `app/models.py`, `app/pipeline.py` |
 | `test_NN.m` (metriche, modo Point/Group) | `app/pipeline.py` |
+
+---
+
+## Relazione di analisi (dicembre 2026)
+
+Analisi del backend sui dati reali dei 4 pazienti in `data/` (112502, 44202, 54802, 63502) e sul dataset sintetico.
+Tutte le prove sono state eseguite con reti e storico in cartelle temporanee: `saved_models/` ed `epilessia.db` non
+sono stati toccati. Gli script sono in `../_lab/` (fuori dai repo): `profile_data.py`, `timing.py`, `combined_check.py`.
+
+### 1. Dati e split
+
+| Dataset | Ore | Vettori | Usati | Crisi | Crisi fit / val / test |
+|---|---:|---:|---:|---:|---|
+| synthetic | 13,8 | 49.505 | 48.305 | 14 | 7 / 3 / 4 |
+| 112502 | 155,0 | 557.853 | 305.959 | 14 | 12 / **0** / 2 |
+| 44202 | 170,6 | 614.300 | 542.004 | 22 | 13 / 4 / 5 |
+| 54802 | 142,0 | 511.213 | 507.525 | 31 | 17 / 3 / 11 |
+| 63502 | 118,9 | 428.135 | 424.870 | 19 | 5 / 6 / 8 |
+| all (nuovo) | 586,5 | — | 1.780.358 | 86 | 47 / 13 / 26 |
+
+"Usati" sono i vettori fino a 300 s dopo l'ultima crisi: il resto viene scartato da `make_split`.
+
+Osservazioni:
+
+- **Lo split e' a tempo, non a crisi** (75% training di cui l'ultimo 20% validazione, 25% test). Su **112502 la validazione
+  non contiene nessuna crisi**: l'early stopping sceglie la rete che predice meglio i soli interictali e la calibrazione della
+  soglia non ha nulla da calibrare (restituisce offset nulli), ma i metadati della rete riportano comunque `calibrated: true`.
+  Su 63502 il fit vede solo 5 crisi su 19; su 112502 il test ne ha solo 2, quindi le sue metriche sono molto instabili.
+- **Su 112502 si scarta il 45% della registrazione** (circa 70 ore dopo l'ultima crisi). Sono dati interictali utili proprio
+  per stimare i falsi allarmi nel test.
+
+### 2. Prestazioni delle reti (prova rapida)
+
+Paziente 54802 (11 crisi nel test), opzioni di default (contesto temporale e calibrazione attivi, nessun bilanciamento,
+modo Point), **solo 2 epoche**: e' una misura dei tempi e un primo segnale, non una valutazione definitiva.
+Il tempo comprende caricamento, preprocessing, 2 epoche e valutazione.
+
+| Rete | Tempo | Pre-ictale sens. | spec. | AUC | Ictale sens. | spec. | AUC |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Multilayer | 7,9 s | 0,13 | 0,89 | 0,44 | 0,00 | 1,00 | 0,94 |
+| Layer-recurrent (delays) | 25,0 s | 0,56 | 0,46 | 0,53 | 0,00 | 1,00 | 0,84 |
+| CNN | 3,5 s | 0,34 | 0,66 | 0,49 | 1,00 | 0,89 | 1,00 |
+| LSTM | 12,3 s | 0,46 | 0,60 | 0,61 | 0,78 | 0,97 | 0,95 |
+| Autoencoder | 12,6 s | 0,00 | 1,00 | 0,56 | 0,90 | 0,87 | 0,94 |
+
+Dataset `all`, Multilayer, 2 epoche (23 s): pre-ictale 0,64 / 0,43 / AUC 0,55; ictale 0,00 / 1,00 / AUC 0,84.
+
+Osservazioni:
+
+- **Detection buona, prediction quasi casuale.** L'AUC ictale e' 0,84-1,00, quella pre-ictale 0,44-0,61 (0,5 = caso).
+  Va confermato con training completi (50+ epoche), ma e' coerente con la difficolta' nota della previsione.
+- **AUC alta ma sensibilita' zero** (Multilayer e delays sull'ictale): la rete ordina bene i punti ictali, ma la regola di
+  decisione (argmax + offset calibrati) non li sceglie mai. E' un problema di soglia, non di capacita' di distinguere:
+  la calibrazione attuale (offset in ±3 deviazioni standard, ottimizzati sulla balanced accuracy) non basta per classi
+  cosi' rare.
+- **La CNN non e' confrontabile con le altre**: viene valutata solo su finestre di 29 s con etichetta omogenea e senza
+  sovrapposizione, quindi le transizioni (dove si sbaglia di piu') sono escluse. Il suo AUC ictale 1,00 va letto cosi'.
+- **Costo**: 2-12 s per epoca su un paziente (la rete con ritardi e' la piu' lenta: ciclo Python su 256 passi), circa 10 s
+  per epoca sul dataset `all`. Un confronto completo (5 reti × 5 dataset × alcune opzioni, 50 epoche) richiede ore.
+
+### 3. Altri problemi trovati nel codice
+
+- **`GET /api/datasets` rileggeva tutti i `.mat` a ogni chiamata**: la cache di `load_dataset` ha 4 posti e i dataset sono 5,
+  quindi con accesso ciclico non c'era mai un hit (0 su 10). Circa 2,4 s e 440 MB letti a ogni apertura della UI. *Corretto.*
+- **Lo storico registrava i test con il flag `balance` della richiesta** invece di quello con cui la rete era stata addestrata.
+  Le reti sono salvate per (dataset, rete), quindi il flag nella richiesta di test non cambia nulla. *Corretto.*
+- **Modo Group non causale**: un punto e' confermato se 9 dei 10 punti *successivi* concordano. In tempo reale equivale a un
+  ritardo di circa 9 s sull'allarme; va bene se lo si dichiara, ma non e' un filtro sul passato.
+- **Rete con ritardi + bilanciamento**: con `balance` le righe di training non sono contigue, ma la rete ricorrente le legge
+  come una serie unica e vede salti temporali artificiali.
+- **Upload**: `read_mat` gira dentro un endpoint `async` e blocca il server durante la validazione di file grandi (minore).
+
+### 4. Modifiche fatte
+
+- **Dataset combinato `all`** ("All patients"): ogni paziente viene diviso nel tempo per conto suo e normalizzato sul proprio
+  blocco di fit (mediana/MAD), poi si concatenano tutti i fit, tutte le validazioni e tutti i test. Nessun dato futuro di un
+  paziente entra nel training e il test contiene la parte finale di ognuno. Su questi dati: 86 crisi, 47 / 13 / 26.
+  Limite noto: le feature di contesto (media 30 s, deriva 30 min) si calcolano anche a cavallo tra due pazienti, quindi i primi
+  30 minuti dopo ogni giunzione sono leggermente contaminati.
+- **Cache di `dataset_info` per (id, mtime)**: l'elenco dei dataset passa da circa 2,4 s per chiamata a circa 0 s dopo la prima.
+- **Storico dei test** con il bilanciamento effettivo della rete.
+- Frontend (repo separato): tolto dalla pagina Test l'interruttore "Balanced training set", che non aveva effetto;
+  aggiunta la descrizione del dataset combinato nella pagina Dataset.
+- Test: `tests/test_combined.py` (9 test) e un test in `test_api.py`. Suite: 114 passati, 5 saltati (PostgreSQL).
+
+### 5. Prossimi passi consigliati
+
+In ordine di impatto atteso:
+
+1. **Split per crisi**: tagliare fit / validazione / test tra una crisi e l'altra (fuori dalle zone pre/post-ictali) in base al
+   numero di crisi, garantendo almeno una crisi in validazione e in test.
+2. **Regola di decisione**: soglie per classe sulle probabilita' (uno-contro-tutti) al posto di argmax + offset, e
+   **smoothing causale** dei punteggi (media sugli ultimi 30-60 s) prima della soglia.
+3. **Metriche per evento**, standard nella letteratura sulla previsione: percentuale di crisi con almeno un allarme nei 15 min
+   precedenti, falsi allarmi per ora, anticipo medio. Le metriche per punto attuali non dicono quante crisi sono state
+   previste ne' quanti falsi allarmi arrivano in un'ora, che e' cio' che conta per un sistema di allerta.
+4. **Usare nel test anche i dati dopo l'ultima crisi**, per stimare meglio i falsi allarmi.
+5. **LSTM su sequenze vere** (es. 30-60 s) invece che di lunghezza 1: oggi la LSTM equivale a una rete feed-forward.
+   E' una differenza voluta rispetto al MATLAB, quindi va proposta come opzione e non come correzione.
+6. **Valutazione completa**: 5 reti × 5 dataset con 50 epoche, con e senza contesto e calibrazione, ripetuta su piu' seed.
+7. Nel dataset `all`, calcolare le feature di contesto separatamente per ciascun paziente.
