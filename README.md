@@ -43,15 +43,23 @@ Multilayer (29-25-3), layer-recurrent con ritardi 1:2 (10 neuroni), CNN (input 2
 due autoencoder sparsi + softmax con fine tuning. Le reti addestrate sono salvate in `saved_models/<dataset>/`
 e "Test" usa l'ultima salvata.
 
+**Versioni**: `<dataset>/<rete>.pt` e' sempre la versione *corrente*. Un nuovo training non la sovrascrive: la archivia in
+`<dataset>/.versions/<rete>/<versione>.pt`. La versione e' un id derivato da `trained_at` (`20261218T110316Z`, UTC; `-2`, `-3`... se
+collide). Etichetta e note stanno in `<versione>.json` accanto al `.pt` (non nel db, che si puo' cancellare). PostgreSQL conserva
+solo la corrente.
+
 ## API
 
 | Rotta | Descrizione |
 |---|---|
 | `GET /api/datasets`, `POST /api/datasets` | elenco e upload `.mat` |
-| `GET /api/models?dataset=` | reti salvate per un dataset |
+| `GET /api/models?dataset=` | reti salvate (correnti) per un dataset |
+| `GET /api/saved?dataset=&versions=current\|all` | reti salvate con architettura, strati, impostazioni e ultimi risultati; `all` = tutte le versioni |
+| `PATCH /api/models/{dataset}/{rete}/{versione}` | etichetta e note di una versione |
+| `DELETE /api/models/{dataset}/{rete}[/{versione}]` | cancella la corrente (promuove la piu' recente archiviata) o una versione |
 | `POST /api/train` | avvia un addestramento in background (restituisce un job) |
 | `GET /api/jobs/{id}`, `POST /api/jobs/{id}/cancel` | avanzamento, loss, risultato; annullamento |
-| `POST /api/test` | testa una rete salvata |
+| `POST /api/test` | testa una rete salvata (`version` opzionale, default la corrente) |
 | `GET /api/runs`, `GET\|DELETE /api/runs/{id}`, `DELETE /api/runs` | storico |
 | `GET /api/health` | stato del servizio |
 | `/api/pg/*` | archivio PostgreSQL opzionale (vedi sotto) |
@@ -60,8 +68,9 @@ Documentazione interattiva su http://localhost:8000/docs.
 
 ## Storico (SQLite)
 
-Ogni addestramento e ogni test sono salvati in `epilessia.db` (metriche, parametri, durata, timeline vero/predetto e curva
-di loss). Il file si puo' cancellare in qualsiasi momento: le reti restano in `saved_models/`.
+Ogni addestramento e ogni test sono salvati in `epilessia.db` (metriche, parametri, durata, versione della rete usata, timeline
+vero/predetto e curva di loss). I run precedenti alle versioni (`model_version` nullo) sono attribuiti a una versione in base
+all'intervallo di tempo. Il file si puo' cancellare in qualsiasi momento: le reti restano in `saved_models/`.
 
 ## PostgreSQL (opzionale)
 

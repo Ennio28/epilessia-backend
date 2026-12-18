@@ -43,6 +43,8 @@ CREATE TABLE IF NOT EXISTS pg_runs (
     UNIQUE (source_run_id, created_at)           -- salvare due volte lo stesso run e' idempotente
 );
 CREATE INDEX IF NOT EXISTS idx_pg_runs_dataset ON pg_runs (dataset, id DESC);
+-- versione della rete usata dal run (NULL nei run precedenti): aggiunta ai database gia' esistenti
+ALTER TABLE pg_runs ADD COLUMN IF NOT EXISTS model_version TEXT;
 
 CREATE TABLE IF NOT EXISTS pg_models (
     dataset    TEXT NOT NULL,
@@ -67,7 +69,7 @@ CREATE TABLE IF NOT EXISTS pg_datasets (
 _RUN_LIST_COLUMNS = (
     "id, source_run_id, created_at, saved_at, action, dataset, network, balance, specification, "
     "classification, epochs, enc1, enc2, duration_s, pre_sensitivity, pre_specificity, "
-    "ict_sensitivity, ict_specificity, pre_auc, ict_auc"
+    "ict_sensitivity, ict_specificity, pre_auc, ict_auc, model_version"
 )
 
 _schema_ready: set[str] = set()
@@ -134,10 +136,11 @@ def save_run(run: dict) -> tuple[int, bool]:
             """INSERT INTO pg_runs (source_run_id, created_at, action, dataset, network, balance,
                    specification, classification, epochs, enc1, enc2, duration_s,
                    pre_sensitivity, pre_specificity, ict_sensitivity, ict_specificity,
-                   pre_auc, ict_auc, result, history)
+                   pre_auc, ict_auc, result, history, model_version)
                VALUES (%s, %s::timestamptz, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                       %s, %s, %s, %s, %s, %s, %s, %s)
-               ON CONFLICT (source_run_id, created_at) DO UPDATE SET saved_at = now()
+                       %s, %s, %s, %s, %s, %s, %s, %s, %s)
+               ON CONFLICT (source_run_id, created_at) DO UPDATE SET saved_at = now(),
+                   model_version = COALESCE(pg_runs.model_version, EXCLUDED.model_version)
                RETURNING id, (xmax = 0) AS inserted""",
             (run.get("id"), run["created_at"], run["action"], run["dataset"], run["network"],
              bool(run["balance"]), run["specification"], run["classification"], run.get("epochs"),
@@ -145,7 +148,7 @@ def save_run(run: dict) -> tuple[int, bool]:
              res["preictal"]["sensitivity"], res["preictal"]["specificity"],
              res["ictal"]["sensitivity"], res["ictal"]["specificity"],
              res["preictal"].get("auc"), res["ictal"].get("auc"),
-             _jsonb(res), _jsonb(run.get("history"))),
+             _jsonb(res), _jsonb(run.get("history")), run.get("model_version")),
         ).fetchone()
     return int(row["id"]), bool(row["inserted"])
 

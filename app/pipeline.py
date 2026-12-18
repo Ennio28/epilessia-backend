@@ -10,6 +10,7 @@ Rispetto all'originale MATLAB:
 """
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Callable
@@ -19,12 +20,14 @@ import torch
 import torch.nn.functional as F
 from scipy.stats import rankdata
 
-from . import data
+from . import data, versions
 from .config import MODELS_DIR
 from .data import ICTAL, INTERICTAL, PREICTAL, Scaler, Split
 from .features import Preprocessor, causal_mean
 from .jobs import Job
-from .models import CHUNK, KINDS, N_CLASSES, SEQ_LEN, WINDOW, StackedAutoencoder, build_model
+from .models import CHUNK, KINDS, N_CLASSES, SEQ_LEN, WINDOW, StackedAutoencoder, build_model, layer_specs
+
+log = logging.getLogger("epilessia")
 
 torch.set_num_threads(max(1, min(4, torch.get_num_threads())))
 
@@ -324,8 +327,9 @@ def train(job: Job, opts: TrainOptions) -> dict:
         "decision": decision.to_dict(), "split": opts.split, "seq_len": seq_len,
         "trained_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
-    save_model(opts.dataset, kind, model, prep, decision, meta)
+    # prima la valutazione: se fallisce non si salva (e non si archivia) niente
     result = evaluate(kind, model, prep, decision, split, opts.group, seq_len)
+    meta["version"] = save_model(opts.dataset, kind, model, prep, decision, meta)
     result["meta"] = meta
     return result
 
@@ -455,26 +459,33 @@ def calibrate(scores: np.ndarray, truth: np.ndarray, specification: str,
 # Salvataggio / caricamento
 # --------------------------------------------------------------------------- #
 def model_path(dataset: str, kind: str):
-    if not data.valid_id(dataset) or kind not in KINDS:
-        raise ValueError("Dataset o rete non valida")
-    return MODELS_DIR / dataset / f"{kind}.pt"
+    """File della versione corrente (le precedenti sono in ``<dataset>/.versions/<rete>/``, vedi ``versions.py``)."""
+    return versions.current_path(dataset, kind)
 
 
-def save_model(dataset: str, kind: str, model, prep: Preprocessor, decision: Decision, meta: dict) -> None:
-    path = model_path(dataset, kind)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    torch.save({"state": model.state_dict(), "prep": prep.to_dict(), "bias": [float(b) for b in decision.bias],
-                "decision": decision.to_dict(), "meta": meta}, path)
+def save_model(dataset: str, kind: str, model, prep: Preprocessor, decision: Decision, meta: dict) -> str:
+    """Salva la rete come versione corrente (archiviando la precedente) e restituisce la sua versione."""
+    return versions.write_current(dataset, kind, {
+        "state": model.state_dict(), "prep": prep.to_dict(), "bias": [float(b) for b in decision.bias],
+        "decision": decision.to_dict(), "meta": meta})
 
 
-def load_model(dataset: str, kind: str):
-    """(rete, preprocessing, regola di decisione, metadati) dell'ultima rete salvata."""
-    path = model_path(dataset, kind)
-    if not path.exists():
-        raise FileNotFoundError(
-            f"Nessuna rete '{kind}' salvata per il dataset '{dataset}': addestrala prima.")
-    ckpt = torch.load(path, map_location="cpu", weights_only=True)
-    meta = ckpt["meta"]
+def _resolve(dataset: str, kind: str, version: str | None) -> versions.VersionRef:
+    ref = versions.resolve(dataset, kind, version)
+    if ref is None:
+        if version is None:
+            raise FileNotFoundError(
+                f"Nessuna rete '{kind}' salvata per il dataset '{dataset}': addestrala prima.")
+        raise FileNotFoundError(f"Nessuna versione '{version}' della rete '{kind}' per il dataset '{dataset}'")
+    return ref
+
+
+def load_model(dataset: str, kind: str, version: str | None = None):
+    """(rete, preprocessing, regola di decisione, metadati) di una rete salvata (``None`` = la corrente)."""
+    ref = _resolve(dataset, kind, version)
+    ckpt = versions.load_checkpoint(versions.read_bytes(ref.path))
+    meta = dict(ckpt["meta"])
+    meta["version"] = ref.version  # le reti vecchie non l'hanno scritta nel file
     if "prep" in ckpt:
         prep = Preprocessor.from_dict(ckpt["prep"])
     else:  # rete salvata dalla versione precedente (normalizzazione min-max, nessuna calibrazione)
@@ -493,40 +504,40 @@ def saved_models(dataset: str) -> dict[str, dict | None]:
     out: dict[str, dict | None] = {}
     for kind in KINDS:
         path = model_path(dataset, kind)
-        if path.exists():
-            out[kind] = torch.load(path, map_location="cpu", weights_only=True)["meta"]
-        else:
-            out[kind] = None
+        out[kind] = versions.describe_file(path)["meta"] if path.exists() else None
     return out
 
 
-def describe_model(dataset: str, kind: str) -> dict | None:
-    """Caratteristiche di una rete salvata: architettura, parametri, input e impostazioni di training."""
-    path = model_path(dataset, kind)
-    if not path.exists():
+def describe_model(dataset: str, kind: str, version: str | None = None) -> dict | None:
+    """Caratteristiche di una versione salvata (``None`` = la corrente): versione, etichetta e note,
+    architettura, strati, parametri, input e impostazioni di training. ``None`` se non esiste."""
+    ref = versions.resolve(dataset, kind, version)
+    if ref is None:
         return None
-    ckpt = torch.load(path, map_location="cpu", weights_only=True)
-    meta = ckpt["meta"]
-    params = int(sum(v.numel() for v in ckpt["state"].values()))  # queste reti non hanno buffer
-    prep = ckpt.get("prep")
-    n_base = len(prep["median"]) if prep else len(ckpt.get("scaler", {}).get("lo", [])) or data.N_FEATURES
+    info = versions.describe_file(ref.path)  # in cache per (file, mtime)
+    meta = info["meta"]
+    meta["version"] = ref.version
+    n_base = info["n_base"]
     n_in = n_base * (1 + len(meta.get("context", []))) if uses_context(kind) else n_base
     seq = meta.get("seq_len", SEQ_LEN)
+    try:
+        layers = layer_specs(kind, info["shapes"], n_in, seq)
+    except ValueError:
+        log.exception("Strati non ricavabili: %s/%s/%s", dataset, kind, ref.version)
+        layers = None
     return {
-        "dataset": dataset, "network": kind, "meta": meta,
+        "dataset": dataset, "network": kind, "version": ref.version, "current": ref.current,
+        **versions.read_sidecar(dataset, kind, ref.version), "meta": meta,
         "architecture": ARCHITECTURE[kind].format(n=n_in, seq=seq, e1=meta.get("enc1", 25), e2=meta.get("enc2", 25)),
-        "parameters": params, "inputs": n_in, "base_features": n_base,
-        "file_kb": round(path.stat().st_size / 1024, 1),
-        "legacy": "prep" not in ckpt,
+        "parameters": info["params"], "inputs": n_in, "base_features": n_base,
+        "file_kb": info["file_kb"], "legacy": info["legacy"], "layers": layers,
     }
 
 
 def delete_model(dataset: str, kind: str) -> bool:
-    path = model_path(dataset, kind)
-    if not path.exists():
-        return False
-    path.unlink()
-    return True
+    """Cancella la versione corrente (la piu' recente tra le archiviate, se ci sono, diventa la corrente)."""
+    ref = versions.resolve(dataset, kind)
+    return ref is not None and versions.delete_version(dataset, kind, ref.version) is not None
 
 
 def saved_datasets() -> list[str]:
@@ -537,9 +548,9 @@ def saved_datasets() -> list[str]:
                   if p.is_dir() and data.valid_id(p.name) and any((p / f"{k}.pt").exists() for k in KINDS))
 
 
-def test_saved(dataset: str, kind: str, balance: bool, group: bool) -> dict:
-    """Testa l'ultima rete salvata sullo stesso split con cui e' stata addestrata (le reti vecchie: ``time``)."""
-    model, prep, decision, meta = load_model(dataset, kind)
+def test_saved(dataset: str, kind: str, balance: bool, group: bool, version: str | None = None) -> dict:
+    """Testa una rete salvata (``None`` = l'ultima) sullo stesso split con cui e' stata addestrata (le reti vecchie: ``time``)."""
+    model, prep, decision, meta = load_model(dataset, kind, version)
     split = data.split_dataset(dataset, balance, meta.get("split", "time"))
     result = evaluate(kind, model, prep, decision, split, group, meta.get("seq_len", SEQ_LEN))
     result["meta"] = meta

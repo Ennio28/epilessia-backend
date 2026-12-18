@@ -1,6 +1,8 @@
 """Architetture di rete (porting di ``train_NN.m`` da MATLAB a PyTorch)."""
 from __future__ import annotations
 
+import math
+
 import torch
 from torch import nn
 import torch.nn.functional as F
@@ -9,6 +11,7 @@ from .data import N_FEATURES
 
 N_CLASSES = 3
 WINDOW = 29      # lato dell'"immagine" 29x29 data in pasto alla CNN
+POOL = 2         # lato (e passo) del max-pooling della CNN
 SEQ_LEN = 1      # come nell'originale: ogni vettore di feature e' una sequenza di lunghezza 1
 CHUNK = 256      # lunghezza dei segmenti temporali per la rete con ritardi
 
@@ -58,10 +61,10 @@ class CNN(nn.Module):
     def __init__(self, n_in: int = N_FEATURES):
         super().__init__()
         self.conv = nn.Conv2d(1, 20, kernel_size=5)
-        self.fc = nn.Linear(20 * ((n_in - 4) // 2) * ((WINDOW - 4) // 2), N_CLASSES)
+        self.fc = nn.Linear(20 * ((n_in - 4) // POOL) * ((WINDOW - 4) // POOL), N_CLASSES)
 
     def forward(self, x):  # (B, 1, F, 29)
-        x = F.max_pool2d(F.relu(self.conv(x)), 2, 2)
+        x = F.max_pool2d(F.relu(self.conv(x)), POOL, POOL)
         return self.fc(x.flatten(1))
 
 
@@ -129,3 +132,103 @@ def build_model(kind: str, enc1: int = 25, enc2: int = 25, n_in: int = N_FEATURE
     if kind == "autoencoder":
         return StackedAutoencoder(enc1, enc2, n_in)
     raise ValueError(f"Rete sconosciuta: {kind}")
+
+
+# --------------------------------------------------------------------------- #
+# Descrizione a strati (per la UI): calcolata dalle shape reali del state_dict
+# --------------------------------------------------------------------------- #
+def layer_specs(kind: str, shapes: dict[str, tuple[int, ...]], n_in: int, seq_len: int = SEQ_LEN) -> list[dict]:
+    """Strati di una rete salvata, dalle shape dei suoi tensori (funzione pura, nessun tensore).
+
+    Ogni strato e' ``{name, kind, label, units, shape, activation?, params, ...}``:
+    * ``units``: neuroni (dense/recurrent/lstm/encoder/output), filtri (conv/pool), elementi (flatten),
+      feature (input);
+    * ``shape``: forma dell'uscita per un campione, senza batch (es. conv ``[20, 25, 25]``);
+    * ``params``: parametri addestrabili dello strato. Ogni chiave del state_dict appartiene a uno strato
+      solo, quindi la somma dei ``params`` e' sempre il numero totale di parametri della rete;
+    * ``decoderParams`` (solo encoder degli autoencoder): la parte di ``params`` che e' il decoder, usato solo
+      per il pre-addestramento; ``params - decoderParams`` e' quanto serve all'inferenza.
+    Solleva ``ValueError`` se una chiave non e' assegnata a nessuno strato o se mancano quelle attese.
+    """
+    shapes = {k: tuple(int(d) for d in v) for k, v in shapes.items()}
+    used: set[str] = set()
+
+    def take(*prefixes: str) -> int:
+        keys = [k for k in shapes if k not in used and k.startswith(prefixes)]
+        if not keys:
+            raise KeyError(prefixes)
+        used.update(keys)
+        return sum(math.prod(shapes[k]) for k in keys)
+
+    def layer(name: str, lkind: str, label: str, units: int, shape: list[int], params: int = 0, **extra) -> dict:
+        out = {"name": name, "kind": lkind, "label": label, "units": units, "shape": shape}
+        out.update({k: v for k, v in extra.items() if v is not None})
+        out["params"] = params
+        return out
+
+    act_out = "linear" if kind in ("multilayer", "delays") else "softmax"  # MSE: uscite lineari; altrimenti logit + softmax
+    try:
+        if kind == "multilayer":
+            hidden, n = shapes["hidden.weight"]
+            classes = shapes["out.weight"][0]
+            layers = [
+                layer("input", "input", "Input", n, [n]),
+                layer("hidden", "dense", "Hidden", hidden, [hidden], take("hidden."), activation="sigmoid"),
+                layer("output", "output", "Output", classes, [classes], take("out."), activation=act_out),
+            ]
+        elif kind == "delays":
+            hidden, n = shapes["inp.weight"]
+            classes = shapes["out.weight"][0]
+            n_delays = sum(1 for k in shapes if k.startswith("rec.") and k.endswith(".weight"))
+            layers = [
+                layer("input", "input", "Input", n, [n]),
+                layer("recurrent", "recurrent", "Recurrent", hidden, [hidden], take("inp.", "rec."),
+                      activation="sigmoid", delays=list(range(1, n_delays + 1))),
+                layer("output", "output", "Output", classes, [classes], take("out."), activation=act_out),
+            ]
+        elif kind == "cnn":
+            filters, _, kh, kw = shapes["conv.weight"]
+            fc_in, classes = shapes["fc.weight"][1], shapes["fc.weight"][0]
+            h, w = n_in - kh + 1, WINDOW - kw + 1
+            ph, pw = h // POOL, w // POOL
+            if fc_in != filters * ph * pw:
+                raise ValueError("Ingresso del layer finale incoerente con convoluzione e pooling")
+            layers = [
+                layer("input", "input", "Input", n_in, [1, n_in, WINDOW]),
+                layer("conv", "conv", f"Conv {kh}×{kw}", filters, [filters, h, w], take("conv."),
+                      activation="relu", kernel=[kh, kw]),
+                layer("pool", "pool", f"Max-pool {POOL}", filters, [filters, ph, pw], pool=POOL),
+                layer("flatten", "flatten", "Flatten", fc_in, [fc_in]),
+                layer("output", "output", "Output", classes, [classes], take("fc."), activation=act_out),
+            ]
+        elif kind == "lstm":
+            n = shapes["lstm.weight_ih_l0"][1]
+            hidden = shapes["lstm.weight_hh_l0"][1]
+            classes = shapes["fc.weight"][0]
+            layers = [
+                layer("input", "input", "Input", n, [seq_len, n], steps=seq_len),
+                layer("lstm", "lstm", "LSTM", hidden, [hidden], take("lstm."), steps=seq_len),
+                layer("output", "output", "Output", classes, [classes], take("fc."), activation=act_out),
+            ]
+        elif kind == "autoencoder":
+            e1, n = shapes["ae1.enc.weight"]
+            e2 = shapes["ae2.enc.weight"][0]
+            classes = shapes["softmax.weight"][0]
+            dec1, dec2 = take("ae1.dec."), take("ae2.dec.")  # il decoder e' conteggiato nel proprio encoder
+            layers = [
+                layer("input", "input", "Input", n, [n]),
+                layer("encoder1", "encoder", "Sparse AE 1", e1, [e1], take("ae1.enc.") + dec1,
+                      activation="sigmoid", decoderParams=dec1),
+                layer("encoder2", "encoder", "Sparse AE 2", e2, [e2], take("ae2.enc.") + dec2,
+                      activation="sigmoid", decoderParams=dec2),
+                layer("output", "output", "Softmax", classes, [classes], take("softmax."), activation=act_out),
+            ]
+        else:
+            raise ValueError(f"Rete sconosciuta: {kind}")
+    except (KeyError, IndexError, ValueError) as e:
+        raise ValueError(f"Strati non ricavabili dal state_dict di '{kind}': {e}") from e
+    if used != set(shapes):
+        raise ValueError(f"Chiavi del state_dict non assegnate a nessuno strato: {sorted(set(shapes) - used)}")
+    if sum(layer["params"] for layer in layers) != sum(math.prod(s) for s in shapes.values()):
+        raise ValueError("La somma dei parametri degli strati non coincide con quella della rete")
+    return layers

@@ -33,6 +33,9 @@ def clean_state():
         for child in d.iterdir():
             shutil.rmtree(child) if child.is_dir() else child.unlink()
     config.DB_PATH.unlink(missing_ok=True)
+    from app import versions
+
+    versions.clear_cache()
     yield
 
 

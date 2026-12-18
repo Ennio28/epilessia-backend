@@ -22,6 +22,7 @@ docker compose up -d --build                       # API + PostgreSQL in contain
   Il dataset virtuale `all` (`COMBINED_ID`) non e' una serie unica: usare sempre `split_dataset()`, mai `load_dataset("all")`.
   `dataset_info` e' in cache per (id, mtime).
 - `features.py` — feature di contesto temporale. `models.py` — le 5 reti. `pipeline.py` — training, test, metriche (Point/Group).
+- `versions.py` — versioni delle reti: `<rete>.pt` = corrente, precedenti in `.versions/<rete>/<versione>.pt` + sidecar `.json` (etichetta/note); scrittura atomica sotto lock, cache dei metadati, attribuzione dei run dello storico alle versioni.
 - `jobs.py` — gestore dei training in background (stato, avanzamento, annullamento).
 - `db.py` — storico SQLite (`epilessia.db`). `pgdb.py` + `pg_api.py` — archivio **opzionale** PostgreSQL su `/api/pg/*`.
 - `config.py` — percorsi e variabili d'ambiente.
