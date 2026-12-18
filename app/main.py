@@ -20,6 +20,7 @@ from .jobs import manager
 from .models import KINDS
 
 Kind = Literal["multilayer", "delays", "cnn", "lstm", "autoencoder"]
+
 Specification = Literal["prediction", "detection", "none"]
 
 log = logging.getLogger("epilessia")
