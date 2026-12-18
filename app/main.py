@@ -9,10 +9,11 @@ from typing import Literal
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import data, db, pipeline
+from . import data, db, pg_api, pgdb, pipeline
 from .config import DATA_DIR, FRONTEND_DIST, MAX_UPLOAD_BYTES
 from .jobs import manager
 from .models import KINDS
@@ -55,6 +56,14 @@ def _check_dataset(dataset_id: str) -> None:
         raise HTTPException(400, "Identificativo dataset non valido")
     if dataset_id != data.SYNTHETIC_ID and not data.dataset_path(dataset_id).exists():
         raise HTTPException(404, f"Dataset '{dataset_id}' non trovato")
+
+
+app.include_router(pg_api.router)
+
+
+@app.exception_handler(pgdb.PgUnavailable)
+def pg_unavailable(_request, exc: pgdb.PgUnavailable):
+    return JSONResponse({"detail": str(exc)}, status_code=503)
 
 
 @app.get("/api/datasets")

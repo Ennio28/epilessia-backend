@@ -1,0 +1,22 @@
+# PostgreSQL locale per le API /api/pg/...   ->   docker compose up -d
+# URL di default dell'app: postgresql://epilessia:epilessia@127.0.0.1:5432/epilessia
+# (si cambia con la variabile d'ambiente EPILESSIA_PG_URL)
+services:
+  postgres:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: epilessia
+      POSTGRES_PASSWORD: epilessia
+      POSTGRES_DB: epilessia
+    ports:
+      - "127.0.0.1:5432:5432"   # solo localhost
+    volumes:
+      - epilessia-pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U epilessia"]
+      interval: 5s
+      retries: 10
+
+volumes:
+  epilessia-pg:

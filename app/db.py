@@ -106,6 +106,12 @@ def list_runs(dataset: str | None = None, limit: int = 50) -> list[dict]:
         return [_row(r) for r in conn.execute(sql, args)]
 
 
+def all_runs() -> list[dict]:
+    """Tutti i run completi (con JSON), dal piu' vecchio: usato per la copia su PostgreSQL."""
+    with connect() as conn:
+        return [_row(r) for r in conn.execute("SELECT * FROM runs ORDER BY id")]
+
+
 def get_run(run_id: int) -> dict | None:
     with connect() as conn:
         r = conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
