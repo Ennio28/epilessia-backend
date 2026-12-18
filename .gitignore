@@ -9,6 +9,11 @@ wheels/
 # Virtual environments
 .venv
 
+# Configurazione locale: si committa solo .env.sample
+.env
+.env.*
+!.env.sample
+
 # Epilessia: dati locali, reti addestrate e database
 data/
 saved_models/
