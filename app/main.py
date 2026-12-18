@@ -111,6 +111,51 @@ def get_models(dataset: str):
     return pipeline.saved_models(dataset)
 
 
+def _run_summary(run: dict | None) -> dict | None:
+    """Esecuzione dello storico ridotta a quello che serve per descrivere una rete (niente timeline/loss)."""
+    if run is None:
+        return None
+    res = run["result"]
+    return {
+        "id": run["id"], "created_at": run["created_at"], "duration_s": run["duration_s"],
+        "classification": run["classification"],
+        "preictal": res["preictal"], "ictal": res["ictal"], "events": res.get("events"),
+        "n_test": res.get("n_test"), "support": res.get("support"),
+    }
+
+
+@app.get("/api/saved")
+def get_saved(dataset: str | None = None):
+    """Tutte le reti salvate (o quelle di un dataset) con architettura, impostazioni e ultimi risultati."""
+    if dataset is not None:
+        _check_dataset(dataset)
+    out = []
+    for ds in [dataset] if dataset else pipeline.saved_datasets():
+        for kind in KINDS:
+            info = pipeline.describe_model(ds, kind)
+            if info is None:
+                continue
+            try:
+                train_run, test_run = db.latest_run(ds, kind, "train"), db.latest_run(ds, kind, "test")
+            except Exception:  # noqa: BLE001 - lo storico e' un di piu': la rete resta visibile
+                log.exception("Storico non disponibile")
+                train_run = test_run = None
+            # il training registrato deve essere quello della rete salvata (non uno precedente)
+            if train_run and train_run["created_at"] < info["meta"].get("trained_at", ""):
+                train_run = None
+            out.append({**info, "train_run": _run_summary(train_run), "test_run": _run_summary(test_run)})
+    return out
+
+
+@app.delete("/api/models/{dataset}/{network}")
+def delete_saved_model(dataset: str, network: Kind):
+    if not data.valid_id(dataset):
+        raise HTTPException(400, "Identificativo dataset non valido")
+    if not pipeline.delete_model(dataset, network):
+        raise HTTPException(404, f"Nessuna rete '{network}' salvata per il dataset '{dataset}'")
+    return {"deleted": f"{dataset}/{network}"}
+
+
 @app.post("/api/train")
 def start_training(req: TrainRequest):
     _check_dataset(req.dataset)

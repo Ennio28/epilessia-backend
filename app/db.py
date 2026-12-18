@@ -106,6 +106,14 @@ def list_runs(dataset: str | None = None, limit: int = 50) -> list[dict]:
         return [_row(r) for r in conn.execute(sql, args)]
 
 
+def latest_run(dataset: str, network: str, action: str) -> dict | None:
+    """Ultima esecuzione completa (con JSON) di una rete su un dataset."""
+    with connect() as conn:
+        r = conn.execute("SELECT * FROM runs WHERE dataset = ? AND network = ? AND action = ? ORDER BY id DESC LIMIT 1",
+                         (dataset, network, action)).fetchone()
+    return _row(r) if r else None
+
+
 def all_runs() -> list[dict]:
     """Tutti i run completi (con JSON), dal piu' vecchio: usato per la copia su PostgreSQL."""
     with connect() as conn:

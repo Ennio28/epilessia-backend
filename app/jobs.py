@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import threading
+import time
 import traceback
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -24,6 +25,8 @@ class Job:
         self.history: list[dict] = []
         self.result: Any = None
         self.error: str | None = None
+        self.started: float | None = None   # time.time() all'avvio, per tempo trascorso e stima
+        self.finished: float | None = None
         self._cancel = threading.Event()
         self._lock = threading.Lock()
 
@@ -50,9 +53,18 @@ class Job:
 
     def snapshot(self) -> dict:
         with self._lock:
+            elapsed = None
+            if self.started is not None:
+                elapsed = (self.finished or time.time()) - self.started
+            # stima del tempo che manca: proporzionale all'avanzamento (dopo almeno il 2%)
+            remaining = None
+            if self.state == "running" and elapsed is not None and self.progress >= 0.02:
+                remaining = elapsed * (1 - self.progress) / self.progress
             return {
                 "id": self.id, "label": self.label, "state": self.state,
                 "progress": round(self.progress, 4), "stage": self.stage,
+                "elapsed_s": None if elapsed is None else round(elapsed, 1),
+                "remaining_s": None if remaining is None else round(remaining, 1),
                 "history": list(self.history), "result": self.result, "error": self.error,
             }
 
@@ -70,6 +82,7 @@ class JobManager:
             if job._cancel.is_set():
                 job.state = "cancelled"
                 return
+            job.started = time.time()
             job.state = "running"
             try:
                 job.result = fn(job)
@@ -81,6 +94,8 @@ class JobManager:
                 traceback.print_exc()
                 job.error = str(e) or e.__class__.__name__
                 job.state = "error"
+            finally:
+                job.finished = time.time()
 
         self._pool.submit(run)
         return job

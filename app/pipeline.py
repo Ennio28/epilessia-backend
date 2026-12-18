@@ -45,6 +45,16 @@ SMOOTH_GRID = (1, 5, 15, 30, 60, 120)
 # Allarmi separati da meno di questo intervallo contano come uno solo (metriche per evento).
 MERGE_GAP_S = 60
 EVAL_BATCH = 4096
+# rete con ritardi: massimo numero di aggiornamenti per epoca (sui pazienti singoli il batch resta 4-5)
+MAX_DELAY_STEPS = 300
+
+ARCHITECTURE = {
+    "multilayer": "{n} → 25 sigmoid → 3 linear (MSE)",
+    "delays": "{n} → 10 sigmoid, recurrent with delays 1:2 → 3 linear (MSE)",
+    "cnn": "1×{n}×29 window → conv 5×5 ×20 + ReLU → max-pool 2 → 3 (cross-entropy)",
+    "lstm": "{seq}×{n} sequence → LSTM 75 → 3 (cross-entropy)",
+    "autoencoder": "{n} → sparse AE {e1} → sparse AE {e2} → softmax 3 (cross-entropy)",
+}
 
 
 @dataclass
@@ -240,8 +250,11 @@ def train(job: Job, opts: TrainOptions) -> dict:
         if opts.balance:
             cw = cw * inverse_frequency(yd)
         va = chunk_series(xv, yv, cw[yv]) if has_val else None
-        _fit(model, _weighted_mse_seq, chunk_series(xd, yd, cw[yd]), job, epochs=ep, lr=lr,
-             batch_size=bs, val=va)
+        chunks = chunk_series(xd, yd, cw[yd])
+        # il ciclo Python sui 256 passi e' il collo di bottiglia: sui dataset grandi (es. "all") si
+        # allarga il batch per restare sotto ~MAX_DELAY_STEPS aggiornamenti per epoca
+        bs = max(bs, -(-len(chunks[0]) // MAX_DELAY_STEPS))
+        _fit(model, _weighted_mse_seq, chunks, job, epochs=ep, lr=lr, batch_size=bs, val=va)
 
     elif kind == "cnn":
         job.start_stage("Training CNN", 0, 1)
@@ -485,6 +498,43 @@ def saved_models(dataset: str) -> dict[str, dict | None]:
         else:
             out[kind] = None
     return out
+
+
+def describe_model(dataset: str, kind: str) -> dict | None:
+    """Caratteristiche di una rete salvata: architettura, parametri, input e impostazioni di training."""
+    path = model_path(dataset, kind)
+    if not path.exists():
+        return None
+    ckpt = torch.load(path, map_location="cpu", weights_only=True)
+    meta = ckpt["meta"]
+    params = int(sum(v.numel() for v in ckpt["state"].values()))  # queste reti non hanno buffer
+    prep = ckpt.get("prep")
+    n_base = len(prep["median"]) if prep else len(ckpt.get("scaler", {}).get("lo", [])) or data.N_FEATURES
+    n_in = n_base * (1 + len(meta.get("context", []))) if uses_context(kind) else n_base
+    seq = meta.get("seq_len", SEQ_LEN)
+    return {
+        "dataset": dataset, "network": kind, "meta": meta,
+        "architecture": ARCHITECTURE[kind].format(n=n_in, seq=seq, e1=meta.get("enc1", 25), e2=meta.get("enc2", 25)),
+        "parameters": params, "inputs": n_in, "base_features": n_base,
+        "file_kb": round(path.stat().st_size / 1024, 1),
+        "legacy": "prep" not in ckpt,
+    }
+
+
+def delete_model(dataset: str, kind: str) -> bool:
+    path = model_path(dataset, kind)
+    if not path.exists():
+        return False
+    path.unlink()
+    return True
+
+
+def saved_datasets() -> list[str]:
+    """Dataset con almeno una rete salvata (anche se il .mat non c'e' piu')."""
+    if not MODELS_DIR.exists():
+        return []
+    return sorted(p.name for p in MODELS_DIR.iterdir()
+                  if p.is_dir() and data.valid_id(p.name) and any((p / f"{k}.pt").exists() for k in KINDS))
 
 
 def test_saved(dataset: str, kind: str, balance: bool, group: bool) -> dict:
