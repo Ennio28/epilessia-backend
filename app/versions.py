@@ -108,13 +108,13 @@ def sidecar_path(dataset: str, kind: str, version: str) -> Path:
 def _retry(fn, *args):
     """Su Windows ``os.replace``/``unlink``/``open`` falliscono con PermissionError per qualche millisecondo se
     qualcun altro sta leggendo o sostituendo lo stesso file: si riprova con una breve attesa crescente."""
-    for attempt in range(10):
+    for attempt in range(40):
         try:
             return fn(*args)
         except PermissionError:
-            if attempt == 9:
+            if attempt == 39:
                 raise
-            time.sleep(0.01 * (attempt + 1))
+            time.sleep(min(0.01 * (attempt + 1), 0.1))
 
 
 def _replace(src: Path, dst: Path) -> None:
