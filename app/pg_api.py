@@ -1,10 +1,9 @@
 """API ``/api/pg``: salvataggio su PostgreSQL di run, reti addestrate e dataset."""
 from __future__ import annotations
 
-import torch
 from fastapi import APIRouter, HTTPException, Response
 
-from . import data, db, pgdb, pipeline
+from . import data, db, pgdb, pipeline, versions
 from .config import DATA_DIR, MODELS_DIR
 from .models import KINDS
 
@@ -25,8 +24,9 @@ def _store_model(dataset: str, kind: str) -> dict:
     path = pipeline.model_path(dataset, kind)
     if not path.exists():
         raise HTTPException(404, f"Nessuna rete '{kind}' salvata per il dataset '{dataset}'")
-    meta = torch.load(path, map_location="cpu", weights_only=True)["meta"]
-    return pgdb.save_model(dataset, kind, path.read_bytes(), meta)
+    raw = versions.read_bytes(path)  # una sola lettura: i byte salvati sono quelli di cui si legge il meta
+    meta = versions.load_checkpoint(raw)["meta"]
+    return pgdb.save_model(dataset, kind, raw, meta)
 
 
 def _store_dataset(dataset_id: str) -> dict:

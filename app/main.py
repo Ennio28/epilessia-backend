@@ -7,19 +7,20 @@ import time
 from pathlib import Path
 from typing import Literal
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
-from . import data, db, pg_api, pgdb, pipeline
+from . import data, db, pg_api, pgdb, pipeline, versions
 from .config import DATA_DIR, FRONTEND_DIST, MAX_UPLOAD_BYTES
 from .jobs import manager
 from .models import KINDS
 
 Kind = Literal["multilayer", "delays", "cnn", "lstm", "autoencoder"]
+
 Specification = Literal["prediction", "detection", "none"]
 
 log = logging.getLogger("epilessia")
@@ -52,6 +53,14 @@ class TestRequest(BaseModel):
     network: Kind
     balance: bool = False
     classification: Literal["point", "group"] = "point"
+    version: str | None = None  # assente = versione corrente della rete
+
+
+class VersionPatch(BaseModel):
+    """Solo i campi presenti vengono aggiornati; stringa vuota o null cancellano."""
+    model_config = ConfigDict(extra="forbid")
+    label: str | None = Field(None, max_length=80)
+    notes: str | None = Field(None, max_length=2000)
 
 
 def _check_dataset(dataset_id: str) -> None:
@@ -60,6 +69,13 @@ def _check_dataset(dataset_id: str) -> None:
     if not data.dataset_exists(dataset_id):
         raise HTTPException(404, f"Dataset '{dataset_id}' non trovato")
 
+
+def _check_version(version: str) -> None:
+    if not versions.valid_version(version):
+        raise HTTPException(400, "Identificativo versione non valido")
+
+
+versions.cleanup_tmp()  # temporanei di un salvataggio interrotto (qui e non in on_event: vale anche per TestClient)
 
 app.include_router(pg_api.router)
 
@@ -124,33 +140,106 @@ def _run_summary(run: dict | None) -> dict | None:
     }
 
 
+def _network_entries(ds: str, kind: str, only: str | None = None, current_only: bool = False) -> list[dict]:
+    """Versioni salvate di una rete (corrente prima, poi dalla piu' recente) con gli ultimi risultati di ognuna.
+
+    Il run di training/test di una versione e' quello che lo storico le attribuisce (vedi
+    ``versions.attribute_runs``). Un file illeggibile e' registrato nel log e saltato; una versione senza
+    risultati (valutazione o storico falliti) ha ``train_run`` e ``test_run`` null."""
+    infos = []
+    for ref in versions.list_versions(ds, kind):
+        try:
+            infos.append(pipeline.describe_model(ds, kind, ref.version))
+        except Exception:  # noqa: BLE001
+            log.exception("Rete non leggibile: %s/%s/%s", ds, kind, ref.version)
+    infos = [i for i in infos if i is not None]
+    try:
+        attributed = versions.attribute_runs(
+            db.runs_for(ds, kind), [(i["version"], i["meta"].get("trained_at")) for i in infos])
+    except Exception:  # noqa: BLE001 - lo storico e' un di piu': la rete resta visibile
+        log.exception("Storico non disponibile")
+        attributed = {}
+    out = []
+    for info in infos:
+        if (current_only and not info["current"]) or (only is not None and info["version"] != only):
+            continue
+        runs = attributed.get(info["version"], {})
+        full = {}
+        for action in ("train", "test"):
+            run = runs.get(action)
+            try:
+                full[action] = db.get_run(run["id"]) if run else None
+            except Exception:  # noqa: BLE001
+                log.exception("Storico non disponibile")
+                full[action] = None
+        out.append({**info, "train_run": _run_summary(full["train"]), "test_run": _run_summary(full["test"])})
+    return out
+
+
 @app.get("/api/saved")
-def get_saved(dataset: str | None = None):
-    """Tutte le reti salvate (o quelle di un dataset) con architettura, impostazioni e ultimi risultati."""
+def get_saved(dataset: str | None = None, mode: Literal["current", "all"] = Query("current", alias="versions")):
+    """Reti salvate (o quelle di un dataset) con architettura, strati, impostazioni e ultimi risultati.
+
+    ``versions=current`` (default): una voce per (dataset, rete), la versione corrente. ``versions=all``: tutte
+    le versioni, per ogni rete la corrente prima e poi dalla piu' recente."""
     if dataset is not None:
-        _check_dataset(dataset)
+        if not data.valid_id(dataset):
+            raise HTTPException(400, "Identificativo dataset non valido")
+        if not data.dataset_exists(dataset) and not versions.has_models(dataset):
+            raise HTTPException(404, f"Dataset '{dataset}' non trovato")
     out = []
     for ds in [dataset] if dataset else pipeline.saved_datasets():
         for kind in KINDS:
-            info = pipeline.describe_model(ds, kind)
-            if info is None:
-                continue
-            try:
-                train_run, test_run = db.latest_run(ds, kind, "train"), db.latest_run(ds, kind, "test")
-            except Exception:  # noqa: BLE001 - lo storico e' un di piu': la rete resta visibile
-                log.exception("Storico non disponibile")
-                train_run = test_run = None
-            # il training registrato deve essere quello della rete salvata (non uno precedente)
-            if train_run and train_run["created_at"] < info["meta"].get("trained_at", ""):
-                train_run = None
-            out.append({**info, "train_run": _run_summary(train_run), "test_run": _run_summary(test_run)})
+            out += _network_entries(ds, kind, current_only=mode == "current")
     return out
+
+
+def _check_pair(dataset: str, version: str) -> None:
+    if not data.valid_id(dataset):
+        raise HTTPException(400, "Identificativo dataset non valido")
+    _check_version(version)
+
+
+def _missing_version(dataset: str, network: str, version: str) -> HTTPException:
+    return HTTPException(404, f"Nessuna versione '{version}' della rete '{network}' per il dataset '{dataset}'")
+
+
+@app.patch("/api/models/{dataset}/{network}/{version}")
+def patch_saved_version(dataset: str, network: Kind, version: str, body: VersionPatch):
+    """Etichetta e note di una versione (stanno in un file accanto alla rete, non nello storico)."""
+    _check_pair(dataset, version)
+    if versions.resolve(dataset, network, version) is None:
+        raise _missing_version(dataset, network, version)
+    versions.update_sidecar(dataset, network, version,
+                            {k: (getattr(body, k) or "").strip() for k in body.model_fields_set})
+    entries = _network_entries(dataset, network, only=version)
+    if not entries:  # cancellata nel frattempo
+        raise _missing_version(dataset, network, version)
+    return entries[0]
+
+
+@app.delete("/api/models/{dataset}/{network}/{version}")
+def delete_saved_version(dataset: str, network: Kind, version: str):
+    """Cancella una versione. Se e' la corrente, la piu' recente tra le archiviate ne prende il posto."""
+    _check_pair(dataset, version)
+    ref = versions.resolve(dataset, network, version)
+    if ref is None:
+        raise _missing_version(dataset, network, version)
+    if ref.current and manager.is_active(f"{network} @ {dataset}"):
+        raise HTTPException(409, "Addestramento in corso per questa rete: attendi la fine prima di cancellarla")
+    res = versions.delete_version(dataset, network, version)
+    if res is None:
+        raise _missing_version(dataset, network, version)
+    return {"deleted": f"{dataset}/{network}/{version}", "promoted": res["promoted"]}
 
 
 @app.delete("/api/models/{dataset}/{network}")
 def delete_saved_model(dataset: str, network: Kind):
+    """Cancella la rete corrente (se ci sono versioni archiviate la piu' recente diventa la corrente)."""
     if not data.valid_id(dataset):
         raise HTTPException(400, "Identificativo dataset non valido")
+    if manager.is_active(f"{network} @ {dataset}"):
+        raise HTTPException(409, "Addestramento in corso per questa rete: attendi la fine prima di cancellarla")
     if not pipeline.delete_model(dataset, network):
         raise HTTPException(404, f"Nessuna rete '{network}' salvata per il dataset '{dataset}'")
     return {"deleted": f"{dataset}/{network}"}
@@ -183,9 +272,11 @@ def start_training(req: TrainRequest):
 @app.post("/api/test")
 def test_network(req: TestRequest):
     _check_dataset(req.dataset)
+    if req.version is not None:
+        _check_version(req.version)
     try:
         result = pipeline.test_saved(req.dataset, req.network, req.balance,
-                                     req.classification == "group")
+                                     req.classification == "group", req.version)
     except FileNotFoundError as e:
         raise HTTPException(404, str(e)) from e
     except ValueError as e:
@@ -207,7 +298,8 @@ def _record(action: str, req: TrainRequest | TestRequest, result: dict, **extra)
             classification=req.classification, result=result,
             epochs=req.epochs if train else result["meta"].get("epochs"),
             enc1=req.enc1 if train else result["meta"].get("enc1"),
-            enc2=req.enc2 if train else result["meta"].get("enc2"), **extra)
+            enc2=req.enc2 if train else result["meta"].get("enc2"),
+            model_version=result["meta"].get("version"), **extra)
     except Exception:  # noqa: BLE001
         log.exception("Impossibile salvare l'esecuzione nel database")
         return None
@@ -257,7 +349,7 @@ def cancel_job(job_id: str):
 
 @app.get("/api/health")
 def health():
-    return {"ok": True, "networks": list(KINDS)}
+    return {"ok": True, "networks": list(KINDS), "features": ["model_versions", "layers"]}
 
 
 # Se il frontend e' stato compilato (npm run build) viene servito dallo stesso processo.

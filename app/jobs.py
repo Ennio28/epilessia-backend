@@ -103,5 +103,9 @@ class JobManager:
     def get(self, job_id: str) -> Job | None:
         return self._jobs.get(job_id)
 
+    def is_active(self, label: str) -> bool:
+        """C'e' un job in coda o in corso con questa etichetta?"""
+        return any(j.label == label and j.state in ("queued", "running") for j in list(self._jobs.values()))
+
 
 manager = JobManager()

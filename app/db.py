@@ -40,11 +40,15 @@ CREATE INDEX IF NOT EXISTS idx_runs_dataset ON runs (dataset, id DESC);
 _LIST_COLUMNS = (
     "id, created_at, action, dataset, network, balance, specification, classification, "
     "epochs, enc1, enc2, duration_s, pre_sensitivity, pre_specificity, "
-    "ict_sensitivity, ict_specificity, pre_auc, ict_auc"
+    "ict_sensitivity, ict_specificity, pre_auc, ict_auc, model_version"
 )
 
 # colonne aggiunte dopo la prima versione: si aggiungono ai database gia' esistenti
-_MIGRATIONS = {"pre_auc": "REAL", "ict_auc": "REAL"}
+# model_version: versione della rete usata (train: quella prodotta; test: quella testata); NULL nei run vecchi
+_MIGRATIONS = {"pre_auc": "REAL", "ict_auc": "REAL", "model_version": "TEXT"}
+
+# creato dopo le migrazioni: sui database vecchi la colonna model_version esiste solo da allora
+_POST_MIGRATION = "CREATE INDEX IF NOT EXISTS idx_runs_version ON runs (dataset, network, model_version, id DESC)"
 
 
 @contextmanager
@@ -58,6 +62,7 @@ def connect() -> Iterator[sqlite3.Connection]:
         for column, kind in _MIGRATIONS.items():
             if column not in have:
                 conn.execute(f"ALTER TABLE runs ADD COLUMN {column} {kind}")
+        conn.execute(_POST_MIGRATION)
         with conn:  # commit / rollback
             yield conn
     finally:
@@ -76,19 +81,20 @@ def _row(r: sqlite3.Row) -> dict[str, Any]:
 def save_run(*, action: str, dataset: str, network: str, balance: bool, specification: str,
              classification: str, result: dict, epochs: int | None = None,
              enc1: int | None = None, enc2: int | None = None,
-             duration_s: float | None = None, history: list[dict] | None = None) -> int:
+             duration_s: float | None = None, history: list[dict] | None = None,
+             model_version: str | None = None) -> int:
     with connect() as conn:
         cur = conn.execute(
             """INSERT INTO runs (created_at, action, dataset, network, balance, specification,
                    classification, epochs, enc1, enc2, duration_s, pre_sensitivity, pre_specificity,
-                   ict_sensitivity, ict_specificity, pre_auc, ict_auc, result, history)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   ict_sensitivity, ict_specificity, pre_auc, ict_auc, result, history, model_version)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (datetime.now(timezone.utc).isoformat(timespec="seconds"), action, dataset, network,
              int(balance), specification, classification, epochs, enc1, enc2, duration_s,
              result["preictal"]["sensitivity"], result["preictal"]["specificity"],
              result["ictal"]["sensitivity"], result["ictal"]["specificity"],
              result["preictal"].get("auc"), result["ictal"].get("auc"),
-             json.dumps(result), None if history is None else json.dumps(history)),
+             json.dumps(result), None if history is None else json.dumps(history), model_version),
         )
         return int(cur.lastrowid)
 
@@ -112,6 +118,15 @@ def latest_run(dataset: str, network: str, action: str) -> dict | None:
         r = conn.execute("SELECT * FROM runs WHERE dataset = ? AND network = ? AND action = ? ORDER BY id DESC LIMIT 1",
                          (dataset, network, action)).fetchone()
     return _row(r) if r else None
+
+
+def runs_for(dataset: str, network: str) -> list[dict]:
+    """Esecuzioni di una rete su un dataset senza i JSON pesanti (id, created_at, action, model_version, ...),
+    dalla piu' recente: una sola query per coppia, poi ``get_run`` solo per quelle che servono."""
+    with connect() as conn:
+        return [_row(r) for r in conn.execute(
+            f"SELECT {_LIST_COLUMNS} FROM runs WHERE dataset = ? AND network = ? ORDER BY id DESC",
+            (dataset, network))]
 
 
 def all_runs() -> list[dict]:
