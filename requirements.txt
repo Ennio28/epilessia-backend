@@ -1,0 +1,7 @@
+fastapi>=0.110
+uvicorn>=0.29
+python-multipart>=0.0.9
+numpy>=1.26
+scipy>=1.11
+torch>=2.2
+h5py>=3.10   # opzionale: solo per .mat salvati in formato MATLAB v7.3
