@@ -380,6 +380,23 @@ def combined_split(balance: bool, ids: list[str] | None = None, mode: str = "tim
     return Split(x, y, np.concatenate(blocks["fit_idx"]), n_fit, n_train, starts)
 
 
+def foreign_split(dataset_id: str, model_dataset: str) -> Split:
+    """Intera registrazione di ``dataset_id`` come test, per una rete addestrata su ``model_dataset`` (un altro).
+
+    La rete non ha visto nulla di questo dataset, quindi non serve tenere da parte un blocco di training: si
+    usa tutta la serie (piu' crisi, stime meno instabili). Una rete addestrata sul dataset combinato ha
+    imparato su dati normalizzati per paziente (mediana/MAD del blocco di fit): lo stesso trattamento si applica
+    al nuovo paziente. Il contrario (rete di un paziente sul combinato) non e' possibile: il combinato e' gia'
+    normalizzato per paziente e la rete si aspetta valori grezzi.
+    """
+    if dataset_id == COMBINED_ID:
+        raise ValueError("Una rete addestrata su un singolo dataset non si puo' provare sul dataset combinato "
+                         "(e' gia' normalizzato per paziente): provala sui singoli pazienti.")
+    s = make_split(*load_dataset(dataset_id), False, "seizures")
+    x = _robust_normalize(s.x, s.x[:s.n_fit_block]) if model_dataset == COMBINED_ID else s.x
+    return Split(x, s.y, np.arange(0), 0, 0)
+
+
 def split_dataset(dataset_id: str, balance: bool, mode: str = "time") -> Split:
     """Split train/validazione/test di un dataset (anche quello combinato)."""
     if dataset_id == COMBINED_ID:

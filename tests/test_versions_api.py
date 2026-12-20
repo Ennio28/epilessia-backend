@@ -23,7 +23,7 @@ def two_trainings():
 
 def test_health_advertises_features():
     h = client.get("/api/health").json()
-    assert h["ok"] is True and h["features"] == ["model_versions", "layers"]
+    assert h["ok"] is True and {"model_versions", "layers"} <= set(h["features"])
 
 
 def test_retraining_archives_the_previous_version_and_lists_both():

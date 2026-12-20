@@ -60,6 +60,21 @@ ARCHITECTURE = {
 }
 
 
+# Impostazioni di ottimizzazione consigliate per rete (usate se la richiesta di training non le specifica).
+# Scelte con lo screening A/B appaiato (stesso paziente, rete e seed) descritto nel README: weight decay, rumore
+# sugli input e learning rate a coseno NON hanno migliorato la generalizzazione (l'AUC pre-ictale resta uguale o
+# scende), l'early stopping la lascia invariata e fa risparmiare tempo: e' l'unica impostazione attiva di default.
+RECOMMENDED: dict[str, dict] = {
+    kind: {"weight_decay": 0.0, "schedule": "none", "patience": 8, "noise": 0.0} for kind in KINDS}
+
+
+def recommended(kind: str) -> dict:
+    """Copia delle impostazioni consigliate per ``kind`` (``weight_decay``, ``schedule``, ``patience``, ``noise``)."""
+    if kind not in RECOMMENDED:
+        raise ValueError(f"Rete sconosciuta: {kind}")
+    return dict(RECOMMENDED[kind])
+
+
 @dataclass
 class TrainOptions:
     dataset: str
@@ -74,6 +89,12 @@ class TrainOptions:
     calibrate: bool = True  # calibra la regola di decisione sulla validazione
     split: str = "seizures"  # seizures | time (come l'originale)
     seq_len: int = SEQ_LEN  # LSTM: secondi di storia per ogni predizione (1 = come l'originale)
+    # regolarizzazione e ottimizzazione (i default riproducono il training della versione precedente)
+    weight_decay: float = 0.0      # AdamW: decadimento dei pesi
+    schedule: str = "none"         # none | cosine (il learning rate scende fino a LR/20)
+    patience: int = 0              # 0 = disattivato; altrimenti si ferma dopo N epoche senza miglioramenti in validazione
+    noise: float = 0.0             # rumore gaussiano (in unita' di deviazione standard) sugli input di training
+    seed: int | None = None        # per riprodurre un training
 
 
 # --------------------------------------------------------------------------- #
@@ -161,11 +182,26 @@ def _batched_loss(model, loss_fn: Callable, tensors, batch_size: int = EVAL_BATC
     return total / n
 
 
+@dataclass
+class Hyper:
+    """Impostazioni di ottimizzazione di ``_fit`` (i default riproducono Adam a learning rate fisso)."""
+    weight_decay: float = 0.0
+    schedule: str = "none"
+    patience: int = 0
+    noise: float = 0.0
+    clip: float = 0.0   # norma massima del gradiente (0 = nessun clipping)
+
+
 def _fit(model, loss_fn: Callable, tensors, job: Job, *, epochs: int, lr: float,
-         batch_size: int, val=None, params=None) -> None:
-    opt = torch.optim.Adam(params if params is not None else model.parameters(), lr=lr)
+         batch_size: int, val=None, params=None, hyper: Hyper = Hyper(), noisy: bool = True) -> None:
+    """Adam(W) con early stopping sulla validazione. ``noisy``: il primo tensore sono feature a cui si puo'
+    aggiungere rumore (falso per le reti che ricevono indici o sequenze)."""
+    params = list(params if params is not None else model.parameters())
+    opt = torch.optim.AdamW(params, lr=lr, weight_decay=hyper.weight_decay)
+    sched = (torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs, eta_min=lr / 20)
+             if hyper.schedule == "cosine" else None)
     n = len(tensors[0])
-    best_state, best_val = None, float("inf")
+    best_state, best_val, best_epoch, stale = None, float("inf"), 0, 0
     for epoch in range(1, epochs + 1):
         job.check()
         model.train()
@@ -173,22 +209,35 @@ def _fit(model, loss_fn: Callable, tensors, job: Job, *, epochs: int, lr: float,
         total = 0.0
         for i in range(0, n, batch_size):
             idx = perm[i:i + batch_size]
+            batch = [t[idx] for t in tensors]
+            if hyper.noise > 0 and noisy:
+                batch[0] = batch[0] + hyper.noise * torch.randn_like(batch[0])
             opt.zero_grad()
-            loss = loss_fn(model, *[t[idx] for t in tensors])
+            loss = loss_fn(model, *batch)
             loss.backward()
+            if hyper.clip > 0:
+                torch.nn.utils.clip_grad_norm_(params, hyper.clip)
             opt.step()
             total += loss.item() * len(idx)
+        if sched is not None:
+            sched.step()
         val_loss = None
         if val is not None:
             model.eval()
             with torch.no_grad():
                 val_loss = _batched_loss(model, loss_fn, val)
             if val_loss < best_val:  # come MATLAB: si tiene la rete col miglior validation
-                best_val = val_loss
+                best_val, best_epoch, stale = val_loss, epoch, 0
                 best_state = {k: v.clone() for k, v in model.state_dict().items()}
+            else:
+                stale += 1
         job.report(epoch, epochs, total / n, val_loss)
+        if hyper.patience and val is not None and stale >= hyper.patience and epoch < epochs:
+            job.stopped_early(epoch, best_epoch)
+            break
     if best_state is not None:
         model.load_state_dict(best_state)
+        job.set_best(best_epoch, best_val)
 
 
 def _weighted_mse(model, x, y, w):
@@ -217,6 +266,13 @@ def train(job: Job, opts: TrainOptions) -> dict:
     kind = opts.kind
     if kind not in KINDS:
         raise ValueError(f"Rete sconosciuta: {kind}")
+    if opts.schedule not in ("none", "cosine"):
+        raise ValueError(f"Schedule sconosciuto: {opts.schedule}")
+    if opts.seed is not None:
+        torch.manual_seed(opts.seed)
+        np.random.seed(opts.seed)
+    hyper = Hyper(opts.weight_decay, opts.schedule, opts.patience, opts.noise,
+                  clip=1.0 if kind in ("lstm", "delays") else 0.0)
     if kind == "autoencoder" and opts.enc2 > opts.enc1:
         raise ValueError("Number of features in the first encoder cannot be lower than in the second encoder")
     seq_len = opts.seq_len if kind == "lstm" else SEQ_LEN
@@ -242,7 +298,7 @@ def train(job: Job, opts: TrainOptions) -> dict:
         cw = class_weights(yf, opts.specification)
         tr = (torch.from_numpy(xf), torch.from_numpy(yf), torch.from_numpy(cw[yf]))
         va = (torch.from_numpy(xv), torch.from_numpy(yv), torch.from_numpy(cw[yv])) if has_val else None
-        _fit(model, _weighted_mse, tr, job, epochs=ep, lr=lr, batch_size=bs, val=va)
+        _fit(model, _weighted_mse, tr, job, epochs=ep, lr=lr, batch_size=bs, val=va, hyper=hyper)
 
     elif kind == "delays":
         job.start_stage("Training network with delays", 0, 1)
@@ -257,7 +313,7 @@ def train(job: Job, opts: TrainOptions) -> dict:
         # il ciclo Python sui 256 passi e' il collo di bottiglia: sui dataset grandi (es. "all") si
         # allarga il batch per restare sotto ~MAX_DELAY_STEPS aggiornamenti per epoca
         bs = max(bs, -(-len(chunks[0]) // MAX_DELAY_STEPS))
-        _fit(model, _weighted_mse_seq, chunks, job, epochs=ep, lr=lr, batch_size=bs, val=va)
+        _fit(model, _weighted_mse_seq, chunks, job, epochs=ep, lr=lr, batch_size=bs, val=va, hyper=hyper)
 
     elif kind == "cnn":
         job.start_stage("Training CNN", 0, 1)
@@ -270,7 +326,7 @@ def train(job: Job, opts: TrainOptions) -> dict:
             except ValueError:
                 va = None  # validazione troppo corta per una finestra
         _fit(model, _ce(balanced_ce_weights(labels)), (torch.from_numpy(imgs), torch.from_numpy(labels)),
-             job, epochs=ep, lr=lr, batch_size=bs, val=va)
+             job, epochs=ep, lr=lr, batch_size=bs, val=va, hyper=hyper)
 
     elif kind == "lstm":
         job.start_stage("Training LSTM", 0, 1)
@@ -279,7 +335,7 @@ def train(job: Job, opts: TrainOptions) -> dict:
         if seq_len == 1:
             seq = lambda a: torch.from_numpy(a).unsqueeze(1)  # noqa: E731
             va = (seq(xv), torch.from_numpy(yv)) if has_val else None
-            _fit(model, ce, (seq(xf), torch.from_numpy(yf)), job, epochs=ep, lr=lr, batch_size=bs, val=va)
+            _fit(model, ce, (seq(xf), torch.from_numpy(yf)), job, epochs=ep, lr=lr, batch_size=bs, val=va, hyper=hyper)
         else:
             # sequenze vere: gli ultimi seq_len secondi, presi dalla serie contigua (anche col bilanciamento)
             zt, st = torch.from_numpy(z), torch.from_numpy(seg)
@@ -287,7 +343,7 @@ def train(job: Job, opts: TrainOptions) -> dict:
             vidx = torch.arange(split.n_fit_block, split.n_train)
             va = (vidx, torch.from_numpy(yv)) if has_val else None
             _fit(model, loss, (torch.from_numpy(split.fit_idx), torch.from_numpy(yf)), job,
-                 epochs=ep, lr=lr, batch_size=bs, val=va)
+                 epochs=ep, lr=lr, batch_size=bs, val=va, hyper=hyper, noisy=False)
 
     else:  # autoencoder: 2 autoencoder sparsi in cascata + softmax + fine tuning
         assert isinstance(model, StackedAutoencoder)
@@ -306,32 +362,66 @@ def train(job: Job, opts: TrainOptions) -> dict:
                 fv = model.ae2.encode(model.ae1.encode(torch.from_numpy(xv)))
         job.start_stage("Softmax layer", 2, 4)
         _fit(model.softmax, ce, (f2, ty), job, epochs=ep, lr=lr, batch_size=bs,
-             val=(fv, torch.from_numpy(yv)) if has_val else None)
+             val=(fv, torch.from_numpy(yv)) if has_val else None, hyper=hyper, noisy=False)
         job.start_stage("Fine tuning", 3, 4)
         _fit(model, ce, (tx, ty), job, epochs=ep, lr=lr / 5, batch_size=bs,
-             val=(torch.from_numpy(xv), torch.from_numpy(yv)) if has_val else None)
+             val=(torch.from_numpy(xv), torch.from_numpy(yv)) if has_val else None, hyper=hyper)
 
     job.check()
 
     decision = Decision()
-    if opts.calibrate and has_val:
-        scores, truth = scores_at(kind, model, z, seg, np.arange(split.n_fit_block, split.n_train), seq_len), yv
-        decision = fit_decision(kind, scores, truth, seg[split.val] - split.n_fit_block)
+    val_scores = val_seg = None
+    if has_val:
+        val_scores = scores_at(kind, model, z, seg, np.arange(split.n_fit_block, split.n_train), seq_len)
+        val_seg = seg[split.val] - split.n_fit_block
+        if opts.calibrate:
+            decision = fit_decision(kind, val_scores, yv, val_seg)
 
     meta = {
         "dataset": opts.dataset, "kind": kind, "balance": opts.balance,
         "specification": opts.specification if kind in MSE_KINDS else "none",
         "epochs": ep, "enc1": opts.enc1, "enc2": opts.enc2,
         "context": [list(op) for op in context], "calibrated": decision.calibrated,
+        "weight_decay": opts.weight_decay, "schedule": opts.schedule, "patience": opts.patience,
+        "noise": opts.noise, "seed": opts.seed,
         "bias": [round(float(b), 4) for b in decision.bias],
         "decision": decision.to_dict(), "split": opts.split, "seq_len": seq_len,
         "trained_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
     # prima la valutazione: se fallisce non si salva (e non si archivia) niente
     result = evaluate(kind, model, prep, decision, split, opts.group, seq_len)
+    result["training"] = training_summary(job, ep)
+    if has_val:
+        evidence = decision.evidence(kind, val_scores, val_seg)
+        result["validation"] = {
+            "n": int(len(yv)), "support": {n: int((yv == i).sum()) for i, n in enumerate(data.CLASS_NAMES)},
+            "preictal_auc": auc_score(evidence[:, PREICTAL], yv == PREICTAL),
+            "ictal_auc": auc_score(evidence[:, ICTAL], yv == ICTAL)}
+        if opts.calibrate:
+            result["warnings"] += [
+                _warning("val_class_missing", f"La validazione non contiene punti {name}: "
+                         f"la soglia {name} non e' stata calibrata (resta 0,5).")
+                for c, name in ((PREICTAL, "pre-ictali"), (ICTAL, "ictali")) if not (yv == c).any()]
+    else:
+        result["warnings"].append(_warning(
+            "no_validation", "Nessuna validazione: niente early stopping ne' calibrazione delle soglie."))
     meta["version"] = save_model(opts.dataset, kind, model, prep, decision, meta)
     result["meta"] = meta
     return result
+
+
+def training_summary(job: Job, epochs: int) -> dict:
+    """Come e' andato l'ultimo stage di training: epoche eseguite, epoca della rete tenuta, early stopping."""
+    run = [h["epoch"] for h in job.history if h["stage"] == job.stage]
+    best = job.best.get(job.stage)
+    return {"stage": job.stage, "epochs_requested": epochs, "epochs_run": max(run) if run else 0,
+            "best_epoch": best["epoch"] if best else None,
+            "early_stopped": any(e["stage"] == job.stage for e in job.early_stops)}
+
+
+def _warning(code: str, message: str) -> dict:
+    """Avviso per l'utente: ``code`` stabile (il frontend puo' tradurlo), ``message`` in italiano."""
+    return {"code": code, "message": message}
 
 
 # --------------------------------------------------------------------------- #
@@ -548,11 +638,22 @@ def saved_datasets() -> list[str]:
                   if p.is_dir() and data.valid_id(p.name) and any((p / f"{k}.pt").exists() for k in KINDS))
 
 
-def test_saved(dataset: str, kind: str, balance: bool, group: bool, version: str | None = None) -> dict:
-    """Testa una rete salvata (``None`` = l'ultima) sullo stesso split con cui e' stata addestrata (le reti vecchie: ``time``)."""
-    model, prep, decision, meta = load_model(dataset, kind, version)
-    split = data.split_dataset(dataset, balance, meta.get("split", "time"))
-    result = evaluate(kind, model, prep, decision, split, group, meta.get("seq_len", SEQ_LEN))
+def test_saved(dataset: str, kind: str, balance: bool, group: bool, version: str | None = None,
+               model_dataset: str | None = None) -> dict:
+    """Testa una rete salvata (``None`` = l'ultima) sullo stesso split con cui e' stata addestrata (le reti vecchie: ``time``).
+
+    ``model_dataset``: dataset su cui la rete e' stata addestrata, se diverso da ``dataset``. In quel caso il test
+    usa l'intera registrazione di ``dataset`` (nessuna parte e' stata vista in training), vedi ``data.foreign_split``.
+    """
+    source = model_dataset or dataset
+    model, prep, decision, meta = load_model(source, kind, version)
+    seq_len = meta.get("seq_len", SEQ_LEN)
+    if source == dataset:
+        split = data.split_dataset(dataset, balance, meta.get("split", "time"))
+        result = evaluate(kind, model, prep, decision, split, group, seq_len)
+    else:
+        result = evaluate(kind, model, prep, decision, data.foreign_split(dataset, source), group, seq_len)
+        result["cross_dataset"] = {"model_dataset": source, "test_dataset": dataset, "scope": "full_recording"}
     result["meta"] = meta
     return result
 
@@ -752,4 +853,18 @@ def evaluate(kind: str, model, prep, decision: Decision | np.ndarray, split: Spl
     if group:
         result["alarms"] = {"preictal": _rising_edges(pred == PREICTAL),
                             "ictal": _rising_edges(pred == ICTAL)}
+    result["warnings"] = result_warnings(result)
     return result
+
+
+FEW_SEIZURES = 5      # sotto questo numero di crisi nel test le metriche per evento sono molto instabili
+
+
+def result_warnings(result: dict) -> list[dict]:
+    """Avvisi per leggere correttamente un risultato (il frontend segnala da solo gli AUC vicini al caso)."""
+    out = []
+    n = result["events"]["ictal"]["seizures"]
+    if n < FEW_SEIZURES:
+        out.append(_warning("few_seizures", f"Nel test ci sono solo {n} crisi: le metriche per evento "
+                            "(crisi previste/rilevate, falsi allarmi) sono molto instabili."))
+    return out

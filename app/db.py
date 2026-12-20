@@ -40,12 +40,13 @@ CREATE INDEX IF NOT EXISTS idx_runs_dataset ON runs (dataset, id DESC);
 _LIST_COLUMNS = (
     "id, created_at, action, dataset, network, balance, specification, classification, "
     "epochs, enc1, enc2, duration_s, pre_sensitivity, pre_specificity, "
-    "ict_sensitivity, ict_specificity, pre_auc, ict_auc, model_version"
+    "ict_sensitivity, ict_specificity, pre_auc, ict_auc, model_version, model_dataset"
 )
 
 # colonne aggiunte dopo la prima versione: si aggiungono ai database gia' esistenti
 # model_version: versione della rete usata (train: quella prodotta; test: quella testata); NULL nei run vecchi
-_MIGRATIONS = {"pre_auc": "REAL", "ict_auc": "REAL", "model_version": "TEXT"}
+# model_dataset: dataset su cui la rete era stata addestrata, solo per i test su un altro dataset (NULL = lo stesso)
+_MIGRATIONS = {"pre_auc": "REAL", "ict_auc": "REAL", "model_version": "TEXT", "model_dataset": "TEXT"}
 
 # creato dopo le migrazioni: sui database vecchi la colonna model_version esiste solo da allora
 _POST_MIGRATION = "CREATE INDEX IF NOT EXISTS idx_runs_version ON runs (dataset, network, model_version, id DESC)"
@@ -82,19 +83,19 @@ def save_run(*, action: str, dataset: str, network: str, balance: bool, specific
              classification: str, result: dict, epochs: int | None = None,
              enc1: int | None = None, enc2: int | None = None,
              duration_s: float | None = None, history: list[dict] | None = None,
-             model_version: str | None = None) -> int:
+             model_version: str | None = None, model_dataset: str | None = None) -> int:
     with connect() as conn:
         cur = conn.execute(
             """INSERT INTO runs (created_at, action, dataset, network, balance, specification,
                    classification, epochs, enc1, enc2, duration_s, pre_sensitivity, pre_specificity,
-                   ict_sensitivity, ict_specificity, pre_auc, ict_auc, result, history, model_version)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   ict_sensitivity, ict_specificity, pre_auc, ict_auc, result, history, model_version, model_dataset)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (datetime.now(timezone.utc).isoformat(timespec="seconds"), action, dataset, network,
              int(balance), specification, classification, epochs, enc1, enc2, duration_s,
              result["preictal"]["sensitivity"], result["preictal"]["specificity"],
              result["ictal"]["sensitivity"], result["ictal"]["specificity"],
              result["preictal"].get("auc"), result["ictal"].get("auc"),
-             json.dumps(result), None if history is None else json.dumps(history), model_version),
+             json.dumps(result), None if history is None else json.dumps(history), model_version, model_dataset),
         )
         return int(cur.lastrowid)
 

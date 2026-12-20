@@ -46,6 +46,12 @@ class TrainRequest(BaseModel):
     calibrate: bool = True   # calibrazione della soglia sulla validazione
     split: Literal["seizures", "time"] = "seizures"  # time = come l'originale MATLAB
     seq_len: int = Field(1, ge=1, le=120)  # solo LSTM: secondi di storia per predizione
+    # ottimizzazione: se omessi valgono i default consigliati per la rete (vedi ``GET /api/train/defaults``)
+    weight_decay: float | None = Field(None, ge=0, le=1)
+    schedule: Literal["none", "cosine"] | None = None
+    patience: int | None = Field(None, ge=0, le=200)   # 0 = nessun early stopping
+    noise: float | None = Field(None, ge=0, le=2)
+    seed: int | None = Field(None, ge=0, le=2**31 - 1)
 
 
 class TestRequest(BaseModel):
@@ -54,6 +60,8 @@ class TestRequest(BaseModel):
     balance: bool = False
     classification: Literal["point", "group"] = "point"
     version: str | None = None  # assente = versione corrente della rete
+    # dataset su cui la rete e' stata addestrata, se diverso da `dataset` (che e' quello su cui si prova)
+    model_dataset: str | None = None
 
 
 class VersionPatch(BaseModel):
@@ -251,12 +259,21 @@ def start_training(req: TrainRequest):
     if req.network == "autoencoder" and req.enc2 > req.enc1:
         raise HTTPException(
             422, "Number of features in the first encoder cannot be lower than in the second encoder")
+    label = f"{req.network} @ {req.dataset}"
+    running = manager.active(label)
+    if running is not None:  # due training della stessa rete si pesterebbero sul file salvato
+        # detail resta una stringa: il frontend la mostra cosi' com'e'. L'id serve a riprendere il job esistente
+        raise HTTPException(409, f"Addestramento di {label} gia' in corso o in coda", headers={"X-Job-Id": running.id})
+    tuning = pipeline.recommended(req.network)
+    tuning.update({k: getattr(req, k) for k in tuning if getattr(req, k) is not None})
     opts = pipeline.TrainOptions(
         dataset=req.dataset, kind=req.network, balance=req.balance,
         specification=req.specification, group=req.classification == "group",
         epochs=req.epochs, enc1=req.enc1, enc2=req.enc2,
         context=req.context, calibrate=req.calibrate, split=req.split, seq_len=req.seq_len,
+        seed=req.seed, **tuning,
     )
+
     def work(job):
         started = time.perf_counter()
         result = pipeline.train(job, opts)
@@ -265,8 +282,15 @@ def start_training(req: TrainRequest):
             history=job.snapshot()["history"])
         return result
 
-    job = manager.submit(f"{req.network} @ {req.dataset}", work)
+    job = manager.submit(label, work, info={"dataset": req.dataset, "network": req.network,
+                                            "action": "train", "epochs_requested": req.epochs})
     return job.snapshot()
+
+
+@app.get("/api/train/defaults")
+def train_defaults():
+    """Impostazioni di ottimizzazione consigliate per ogni rete (quelle usate se la richiesta le omette)."""
+    return {kind: pipeline.recommended(kind) for kind in KINDS}
 
 
 @app.post("/api/test")
@@ -274,9 +298,16 @@ def test_network(req: TestRequest):
     _check_dataset(req.dataset)
     if req.version is not None:
         _check_version(req.version)
+    if req.model_dataset is not None:
+        if not data.valid_id(req.model_dataset):
+            raise HTTPException(400, "Identificativo dataset non valido")
+        if req.model_dataset == req.dataset:
+            req.model_dataset = None  # stesso dataset: e' il test normale
+        elif not versions.has_models(req.model_dataset):
+            raise HTTPException(404, f"Nessuna rete salvata per il dataset '{req.model_dataset}'")
     try:
         result = pipeline.test_saved(req.dataset, req.network, req.balance,
-                                     req.classification == "group", req.version)
+                                     req.classification == "group", req.version, req.model_dataset)
     except FileNotFoundError as e:
         raise HTTPException(404, str(e)) from e
     except ValueError as e:
@@ -299,7 +330,8 @@ def _record(action: str, req: TrainRequest | TestRequest, result: dict, **extra)
             epochs=req.epochs if train else result["meta"].get("epochs"),
             enc1=req.enc1 if train else result["meta"].get("enc1"),
             enc2=req.enc2 if train else result["meta"].get("enc2"),
-            model_version=result["meta"].get("version"), **extra)
+            model_version=result["meta"].get("version"),
+            model_dataset=None if train else req.model_dataset, **extra)
     except Exception:  # noqa: BLE001
         log.exception("Impossibile salvare l'esecuzione nel database")
         return None
@@ -330,12 +362,20 @@ def clear_runs(dataset: str | None = None):
     return {"deleted": db.clear_runs(dataset)}
 
 
+@app.get("/api/jobs")
+def list_jobs(active: bool = False):
+    """Job noti (dal piu' recente), senza curva di loss ne' risultato. ``active=true``: solo in coda o in corso.
+    Serve a riprendere l'avanzamento dopo aver ricaricato la pagina."""
+    return [j.summary() for j in manager.list(active_only=active)]
+
+
 @app.get("/api/jobs/{job_id}")
-def get_job(job_id: str):
+def get_job(job_id: str, history: bool = True):
+    """Stato di un job. ``history=false`` omette la curva di loss (utile per chi interroga spesso)."""
     job = manager.get(job_id)
     if job is None:
         raise HTTPException(404, "Job non trovato")
-    return job.snapshot()
+    return job.snapshot(history=history)
 
 
 @app.post("/api/jobs/{job_id}/cancel")
@@ -349,7 +389,8 @@ def cancel_job(job_id: str):
 
 @app.get("/api/health")
 def health():
-    return {"ok": True, "networks": list(KINDS), "features": ["model_versions", "layers"]}
+    return {"ok": True, "networks": list(KINDS),
+            "features": ["model_versions", "layers", "job_list", "train_defaults", "warnings", "cross_dataset_test"]}
 
 
 # Se il frontend e' stato compilato (npm run build) viene servito dallo stesso processo.

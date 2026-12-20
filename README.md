@@ -131,8 +131,10 @@ solo la corrente.
 | `GET /api/saved?dataset=&versions=current\|all` | reti salvate con architettura, strati, impostazioni e ultimi risultati; `all` = tutte le versioni |
 | `PATCH /api/models/{dataset}/{rete}/{versione}` | etichetta e note di una versione |
 | `DELETE /api/models/{dataset}/{rete}[/{versione}]` | cancella la corrente (promuove la piu' recente archiviata) o una versione |
-| `POST /api/train` | avvia un addestramento in background (restituisce un job) |
-| `GET /api/jobs/{id}`, `POST /api/jobs/{id}/cancel` | avanzamento, loss, risultato; annullamento |
+| `POST /api/train` | avvia un addestramento in background (restituisce un job). Opzioni di ottimizzazione facoltative: `weight_decay`, `schedule`, `patience`, `noise`, `seed`. `409` (con header `X-Job-Id`) se la stessa rete e' gia' in coda o in corso |
+| `GET /api/train/defaults` | impostazioni di ottimizzazione consigliate per ogni rete (usate se la richiesta le omette) |
+| `GET /api/jobs?active=true` | job noti senza curva di loss ne' risultato (per riprendere l'avanzamento dopo un ricaricamento) |
+| `GET /api/jobs/{id}?history=false`, `POST /api/jobs/{id}/cancel` | avanzamento (epoca, loss, posizione in coda, early stopping), risultato; annullamento (subito, se in coda) |
 | `POST /api/test` | testa una rete salvata (`version` opzionale, default la corrente) |
 | `GET /api/runs`, `GET\|DELETE /api/runs/{id}`, `DELETE /api/runs` | storico |
 | `GET /api/health` | stato del servizio |
@@ -293,6 +295,35 @@ In ordine di impatto atteso:
    E' una differenza voluta rispetto al MATLAB, quindi va proposta come opzione e non come correzione.
 6. **Valutazione completa**: 5 reti × 5 dataset con 50 epoche, con e senza contesto e calibrazione, ripetuta su piu' seed.
 7. Nel dataset `all`, calcolare le feature di contesto separatamente per ciascun paziente.
+
+## Miglioramento dell'addestramento (screening A/B)
+
+Punto di partenza (vedi sopra): detection buona (AUC ictale ~0,9), prediction vicina al caso (AUC pre-ictale 0,4-0,65) e
+la rete migliore in validazione e' spesso quella delle prime 1-3 epoche: le reti memorizzano le poche crisi di training.
+Ho aggiunto come opzioni di `TrainOptions` (tutte disattivate di default tranne l'early stopping): weight decay (AdamW),
+learning rate a coseno, early stopping con `patience`, rumore gaussiano sugli input, `seed`, clipping del gradiente per
+LSTM e rete con ritardi. Misurate con `_lab/tune.py`: 4 pazienti (44202, 54802, 63502, 112502) x Multilayer / LSTM /
+Autoencoder x 2 seed, 20 epoche, bilanciato, confronto **appaiato** con la base (stesso paziente, rete e seed).
+Screening completo (168 run, 8 coppie per ogni caso). Sono medie su pochi run con pochissime crisi nel test: le differenze
+piccole (< 0,02) non sono distinguibili dal rumore.
+
+| Opzione | Delta AUC pre-ictale | Delta AUC ictale | Tempo |
+|---|---:|---:|---|
+| weight decay 0,01 / 0,1 | da -0,02 a 0,00 | da -0,01 a 0,00 | invariato |
+| rumore sugli input 0,3 | -0,08 (Multilayer), -0,05 (LSTM), 0,00 (AE) | da -0,00 a +0,02 | invariato |
+| coseno + wd + rumore (combinazioni) | da -0,03 a -0,07 | da -0,00 a +0,01 | invariato |
+| early stopping (patience 6) | da -0,01 a 0,00 | da -0,01 a 0,00 | meno epoche (su 20 epoche il risparmio e' piccolo) |
+
+Conclusione onesta: **le regolarizzazioni non migliorano la generalizzazione** (a un primo sguardo sui dati non appaiati
+sembrava di si': era rumore dovuto a sottoinsiemi diversi). Il limite non e' l'ottimizzazione ma l'informazione: poche
+crisi per paziente e un pre-ictale poco separabile. Per questo il default consigliato e' solo l'**early stopping**
+(`patience=8`), che lascia la qualita' invariata e accorcia i training (soprattutto la rete con ritardi). Le altre
+opzioni restano disponibili (UI: "Advanced") per chi vuole sperimentare. Direzioni piu' promettenti, non provate qui:
+feature di contesto piu' lunghe, valutazione a validazione incrociata per crisi, training su piu' pazienti.
+
+Esperienza d'uso: il risultato di un training contiene ora `training` (epoche eseguite, epoca tenuta, early stopping),
+`validation` (AUC sul blocco di validazione, da confrontare col test per riconoscere l'overfitting) e `warnings`
+(es. meno di 5 crisi nel test); i job espongono epoca, loss, posizione in coda e si possono elencare e riprendere.
 
 ## Licenza
 
