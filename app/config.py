@@ -24,7 +24,8 @@ MODELS_DIR = Path(os.environ.get("EPILESSIA_MODELS_DIR", ROOT / "saved_models"))
 DB_PATH = Path(os.environ.get("EPILESSIA_DB", ROOT / "epilessia.db"))           # storico addestramenti e test
 # Archivio PostgreSQL locale (vedi docker-compose.yml): storico, reti e dataset.
 PG_URL = os.environ.get("EPILESSIA_PG_URL", "postgresql://epilessia:epilessia@127.0.0.1:5432/epilessia")
-FRONTEND_DIST = ROOT.parent / "frontend" / "dist"
+# UI compilata servita dall'API: di default quella del repo `frontend`, cambiabile (es. la nuova UI in `../ui/dist`)
+FRONTEND_DIST = Path(os.environ.get("EPILESSIA_FRONTEND_DIST", ROOT.parent / "frontend" / "dist"))
 
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 MODELS_DIR.mkdir(parents=True, exist_ok=True)

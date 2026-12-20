@@ -287,6 +287,18 @@ def start_training(req: TrainRequest):
     return job.snapshot()
 
 
+@app.get("/api/architecture/{network}")
+def architecture(network: Kind, enc1: int = Query(25), enc2: int = Query(25),
+                 context: bool = True, seq_len: int = Query(1, ge=1, le=120)):
+    """Architettura di una rete con le impostazioni date (strati, parametri, ingressi), anche se non e' addestrata."""
+    if enc1 not in (25, 20, 15) or enc2 not in (25, 20, 15, 10):
+        raise HTTPException(422, "enc1 deve essere 25, 20 o 15; enc2 25, 20, 15 o 10")
+    try:
+        return pipeline.describe_architecture(network, enc1, enc2, context, seq_len)
+    except ValueError as e:
+        raise HTTPException(422, str(e)) from e
+
+
 @app.get("/api/train/defaults")
 def train_defaults():
     """Impostazioni di ottimizzazione consigliate per ogni rete (quelle usate se la richiesta le omette)."""

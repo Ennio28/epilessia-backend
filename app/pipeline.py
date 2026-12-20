@@ -590,6 +590,30 @@ def load_model(dataset: str, kind: str, version: str | None = None):
     return model, prep, decision, meta
 
 
+LOSS_NAME = {"multilayer": "weighted mean squared error", "delays": "weighted mean squared error"}
+
+
+def describe_architecture(kind: str, enc1: int = 25, enc2: int = 25, context: bool = True, seq_len: int = SEQ_LEN) -> dict:
+    """Architettura di una rete con le impostazioni date, senza addestrarla: strati, parametri, ingressi e
+    come viene addestrata. Stessa forma di ``describe_model`` cosi' la UI usa lo stesso disegno."""
+    if kind not in KINDS:
+        raise ValueError(f"Rete sconosciuta: {kind}")
+    if kind == "autoencoder" and enc2 > enc1:
+        raise ValueError("Number of features in the first encoder cannot be lower than in the second encoder")
+    ops = DEFAULT_CONTEXT if (context and uses_context(kind)) else ()
+    n_in = data.N_FEATURES * (1 + len(ops))
+    seq = seq_len if kind == "lstm" else SEQ_LEN
+    model = build_model(kind, enc1, enc2, n_in)
+    shapes = {k: tuple(v.shape) for k, v in model.state_dict().items()}
+    return {
+        "network": kind, "architecture": ARCHITECTURE[kind].format(n=n_in, seq=seq, e1=enc1, e2=enc2),
+        "parameters": sum(int(np.prod(s)) for s in shapes.values()), "inputs": n_in, "base_features": data.N_FEATURES,
+        "context": [list(op) for op in ops], "seq_len": seq, "layers": layer_specs(kind, shapes, n_in, seq),
+        "loss": LOSS_NAME.get(kind, "cross-entropy"), "learning_rate": LR[kind], "batch_size": BATCH[kind],
+        "optimizer": "Adam", "recommended": recommended(kind),
+    }
+
+
 def saved_models(dataset: str) -> dict[str, dict | None]:
     out: dict[str, dict | None] = {}
     for kind in KINDS:
@@ -813,7 +837,8 @@ def class_metrics(pred: np.ndarray, true: np.ndarray, cls: int, score: np.ndarra
     return out
 
 
-def build_timeline(pred: np.ndarray, true: np.ndarray, kind: str, max_bins: int = 300) -> dict:
+def build_timeline(pred: np.ndarray, true: np.ndarray, kind: str, max_bins: int = 300,
+                   evidence: np.ndarray | None = None) -> dict:
     """Serie vero/predetto ridotte a ~300 celle; per ogni cella vale la classe piu'
     grave (ictale > pre-ictale > interictale), cosi' gli eventi brevi restano visibili.
     Tutte le reti, CNN compresa, producono una predizione al secondo."""
@@ -825,8 +850,14 @@ def build_timeline(pred: np.ndarray, true: np.ndarray, kind: str, max_bins: int 
     def reduce(a: np.ndarray) -> list[int]:
         return np.pad(a, (0, pad)).reshape(bins, size).max(axis=1).astype(int).tolist()
 
-    return {"bins": bins, "points_per_bin": size, "unit": "second",
-            "true": reduce(true), "pred": reduce(pred)}
+    out = {"bins": bins, "points_per_bin": size, "unit": "second",
+           "true": reduce(true), "pred": reduce(pred)}
+    if evidence is not None:
+        # punteggio su cui la regola decide (probabilita' smussata), massimo per cella: mostra perche' scatta un allarme
+        out["evidence"] = {
+            name: np.round(np.pad(evidence[:, c], (0, pad)).reshape(bins, size).max(axis=1), 3).tolist()
+            for c, name in ((PREICTAL, "preictal"), (ICTAL, "ictal"))}
+    return out
 
 
 def evaluate(kind: str, model, prep, decision: Decision | np.ndarray, split: Split, group: bool,
@@ -848,7 +879,7 @@ def evaluate(kind: str, model, prep, decision: Decision | np.ndarray, split: Spl
         "support": {n: int((true == i).sum()) for i, n in enumerate(data.CLASS_NAMES)},
         "group": group,
         "decision": decision.to_dict(),
-        "timeline": build_timeline(pred, true, kind),
+        "timeline": build_timeline(pred, true, kind, evidence=evidence),
     }
     if group:
         result["alarms"] = {"preictal": _rising_edges(pred == PREICTAL),

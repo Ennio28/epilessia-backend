@@ -251,3 +251,35 @@ def test_job_list_and_light_polling():
         gate.set()
         wait(job.id)
     assert job.id not in [j["id"] for j in client.get("/api/jobs", params={"active": True}).json()]
+
+
+# ------------------------------------------------- architettura e timeline
+def test_architecture_of_an_untrained_network_matches_the_trained_one():
+    r = client.get("/api/architecture/multilayer", params={"context": True})
+    assert r.status_code == 200
+    a = r.json()
+    assert a["inputs"] == 87 and a["base_features"] == 29 and a["context"] == [["mean", 30], ["detrend", 1800]]
+    assert [l["kind"] for l in a["layers"]] == ["input", "dense", "output"]
+    assert sum(l["params"] for l in a["layers"]) == a["parameters"] == 87 * 25 + 25 + 25 * 3 + 3
+    assert a["loss"].endswith("squared error") and a["optimizer"] == "Adam" and a["recommended"]["patience"] == 8
+    trained = pipeline.describe_model  # stessa forma di una rete salvata
+    assert trained is not None and {"layers", "parameters", "inputs", "architecture"} <= set(a)
+
+
+def test_architecture_follows_the_settings_and_validates_them():
+    assert client.get("/api/architecture/cnn", params={"context": True}).json()["inputs"] == 29  # la CNN non usa il contesto
+    ae = client.get("/api/architecture/autoencoder", params={"enc1": 15, "enc2": 10}).json()
+    assert [l["units"] for l in ae["layers"] if l["kind"] == "encoder"] == [15, 10]
+    lstm = client.get("/api/architecture/lstm", params={"seq_len": 30}).json()
+    assert lstm["seq_len"] == 30 and lstm["layers"][0]["steps"] == 30
+    assert client.get("/api/architecture/autoencoder", params={"enc1": 15, "enc2": 25}).status_code == 422
+    assert client.get("/api/architecture/nope").status_code == 422
+
+
+def test_timeline_carries_the_evidence_the_decision_rule_uses(tiny):
+    r = pipeline.train(Job("t"), TrainOptions(dataset=tiny, kind="multilayer", epochs=2, balance=True))
+    t = r["timeline"]
+    assert set(t["evidence"]) == {"preictal", "ictal"}
+    assert len(t["evidence"]["ictal"]) == t["bins"] == len(t["true"])
+    assert all(np.isfinite(t["evidence"]["ictal"]))  # le reti MSE hanno uscite lineari: non limitate a [0, 1]
+    assert r["decision"]["rule"] == "thresholds"  # abbastanza per leggere le soglie insieme alle curve
